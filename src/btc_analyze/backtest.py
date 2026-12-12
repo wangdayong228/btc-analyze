@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze.scoring import WEIGHTS_FILE, conclusion, layer_scores, load_indicators, load_weights
-from btc_analyze.scoring import regime
+from btc_analyze.scoring import prob, regime
 from btc_analyze.scoring.components import BY_KEY, COMPONENTS, LAYER_WEIGHTS, LAYERS, _bins, pct_score
 from btc_analyze.storage import Store, utcnow
 
@@ -364,6 +364,56 @@ class BacktestResult:
     markdown: str
 
 
+# ---------------- 方向概率（第 12 节） ----------------
+
+PROB_TEST_START = pd.Timestamp("2019-01-01")
+
+
+def _block_mean_ci(x: np.ndarray, block: int, reps: int = 1000, seed: int = 0) -> tuple[float, float]:
+    n = len(x)
+    rng = np.random.default_rng(seed)
+    nb = int(np.ceil(n / block))
+    m = [x[((rng.integers(0, n, nb)[:, None] + np.arange(block)) % n).ravel()[:n]].mean() for _ in range(reps)]
+    return float(np.percentile(m, 5)), float(np.percentile(m, 95))
+
+
+def probability_section(lay: pd.DataFrame, price: pd.Series) -> list[str]:
+    """把"上涨概率"当作预测来评估：2019 年起逐日样本外，每天只用当时已知结果的样本，Brier 分数越低越好。"""
+    lay = lay[lay.index >= EVAL_START].dropna(subset=["C", "T", "composite"])
+    cells = {
+        "结论标签的历史频率（原短期倾向）": lay["composite"].map(conclusion),
+        "周期状态（7 格）的历史频率": regime.state_series(lay),
+        "周期层 × 趋势层（3 × 3 格）的历史频率": pd.cut(lay["C"], [-9, -0.5, 0.5, 9], labels=list("abc")).astype(str)
+        + pd.cut(lay["T"], [-9, -0.5, 0.5, 9], labels=list("abc")).astype(str),
+    }
+    md = ["| 期限 | 方法 | Brier | 技能分 | 与基准之差 90% 区间 | 2019–2022 | 2023 至今 | 概率低于基准 10pp：天数（段）→ 实际上涨 | 高于基准 10pp：天数（段）→ 实际上涨 |",
+          "|---|---|---|---|---|---|---|---|---|"]
+    calib = []
+    for h in (30, 90, 180):
+        wf = prob.walk_forward(lay["composite"], price, h, EVAL_START, PROB_TEST_START)
+        preds = {"历史基准率": wf["base"]}
+        for name, c in cells.items():
+            preds[name] = prob.cell_walk_forward(c, price, h, PROB_TEST_START).reindex(wf.index)
+        preds["**逻辑回归：综合分 → 概率（采用）**"] = wf["p"]
+        y, base = wf["y"], wf["base"]
+        b0 = ((base - y) ** 2)
+        seg = wf.index < pd.Timestamp("2023-01-01")
+        for name, p in preds.items():
+            bs = (p - y) ** 2
+            lo, hi = _block_mean_ci((bs - b0).to_numpy(), h)
+            ss = lambda m: 1 - bs[m].mean() / b0[m].mean()  # noqa: E731
+            lo_m, hi_m = p < base - prob.EDGE, p > base + prob.EDGE
+            tilt = lambda m: f"{int(m.sum())}（{len(regime.episodes(wf.index[m]))}）→ {y[m].mean():.0%}" if m.any() else "—"  # noqa: E731
+            ci = "—" if name == "历史基准率" else f"[{lo:+.4f}, {hi:+.4f}]"
+            md.append(f"| {h} 天 | {name} | {bs.mean():.4f} | {_f(ss(np.ones(len(bs), bool)), True)} | {ci} | {_f(ss(seg), True)} | {_f(ss(~seg), True)} | "
+                      f"{tilt(lo_m)} | {tilt(hi_m)} |")
+        b = pd.cut(wf["p"], [0, .3, .4, .5, .6, .7, .8, 1])
+        g = wf.groupby(b, observed=True).agg(n=("y", "size"), pred=("p", "mean"), real=("y", "mean"))
+        calib.append(f"| {h} 天 | " + "；".join(f"{iv.left:.0%}～{iv.right:.0%}：{int(r['n'])} 天，预测 {r['pred']:.0%} / 实际 {r['real']:.0%}"
+                                               for iv, r in g.iterrows()) + f" | 实际上涨 {y.mean():.0%} |")
+    return md + ["", "逻辑回归的校准（概率分档后，预测均值 vs 实际上涨比例）：", "", "| 期限 | 分档 | 全部 |", "|---|---|---|"] + calib
+
+
 def _f(v, pct=False, signed=True) -> str:
     if v is None or (isinstance(v, float) and not np.isfinite(v)):
         return "—"
@@ -504,4 +554,16 @@ def run(store: Store) -> BacktestResult:
             z = z[z.notna() & (z.index >= EVAL_START)]
             md.append(f"| {name} | {h} 天 | {_f((z.abs() <= 1).mean(), True, False)} | {_f((z.abs() <= 2).mean(), True, False)} | {len(z)} |")
     md.append("")
+
+    md += ["## 12. 方向概率：逐日样本外", "",
+           f"把\"未来 h 天上涨的概率\"当作预测来检验。{PROB_TEST_START:%Y} 年起的每一天，只用当天已经知道结果的样本"
+           "（日期 ≤ 当天 − h）重新估计，再和实际结果比。Brier 分数 = (概率 − 实际 0/1)² 的平均，越低越好；"
+           "技能分 = 1 − Brier / 基准率的 Brier，> 0 说明比\"永远报历史上涨比例\"更准。区间是与基准之差的 90% 块自助区间（块长 h），"
+           "整个区间 < 0 才算明显好于基准。格子类方法的频率向基准率收缩（有效样本 = 天数 / h，先验 2 个独立窗口）。", ""]
+    md += probability_section(lay_cfg, price)
+    md += ["", "结论：按格子（结论标签、周期状态、周期层 × 趋势层）统计频率，格子越细样本外越差——每个格子历史上只有几段行情；"
+           "综合分本身是连续的，用 2 个参数的逻辑回归平滑地换算成概率最稳。90 天明显好于基准（两段都为正），"
+           "并且能识别出偏空的日子：概率比基准低 10pp 以上时实际上涨明显少于基准，结论标签做不到这一点；"
+           "30 天只比基准略好、区间含 0，偏空的日子也没有区分度，只作参考；180 天中间档（50%～80%）校准差，日报不展示。"
+           "注意：逻辑回归是看过结果后从几个方案里选的，偏空的日子也只有约 6 段行情。", ""]
     return BacktestResult(markdown="\n".join(md))

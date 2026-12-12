@@ -1,6 +1,6 @@
 /* BTC 周期日报网页。
  * 数据：/data/index.json（元数据）、/data/history.json（逐日序列）、/data/reports/<日期>.json（存档日报）。
- * 任意日期的周期状态、回撤风险、波动区间都按 scoring/regime.py 的规则在浏览器里重算，
+ * 任意日期的周期状态、回撤风险、波动区间、方向概率都按 scoring/regime.py、scoring/prob.py 的规则在浏览器里重算，
  * 且只用所选日期之前已经走完的行情（与 Python 版在最新日期上结果一致）。
  * 所有来自数据的文字都用 textContent 写入。
  */
@@ -81,6 +81,42 @@
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (p - lo);
   }
   const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN);
+
+  // ---------- 方向概率（与 scoring/prob.py 一致） ----------
+  // 综合分 → 未来 h 天上涨概率：带 L2 收缩（只收缩斜率）的单变量逻辑回归，只用所选日期已知结果的样本。
+  function fitLogit(xs, ys) {
+    const P = S.idx.prob, n = xs.length, ra = P.lam * n / 365 * 1e-6, rb = P.lam * n / 365;
+    let a = 0, b = 0;
+    for (let it = 0; it < 50; it++) {
+      let ga = ra * a, gb = rb * b, haa = ra, hab = 0, hbb = rb;
+      for (let i = 0; i < n; i++) {
+        const p = 1 / (1 + Math.exp(-(a + b * xs[i]))), w = p * (1 - p), r = p - ys[i];
+        ga += r; gb += r * xs[i]; haa += w; hab += w * xs[i]; hbb += w * xs[i] * xs[i];
+      }
+      const det = haa * hbb - hab * hab;
+      if (!(Math.abs(det) > 0)) break;
+      const da = (hbb * ga - hab * gb) / det, db = (haa * gb - hab * ga) / det;
+      a -= da; b -= db;
+      if (Math.max(Math.abs(da), Math.abs(db)) < 1e-8) break;
+    }
+    return [a, b];
+  }
+  function upProb(d, h) {
+    const comp = S.hist.layers.composite, xs = [], ys = [];
+    for (let i = S.e0; i + h <= d; i++) {
+      if (fin(comp[i]) && fin(S.fwd[h][i])) { xs.push(comp[i]); ys.push(S.fwd[h][i] > 0 ? 1 : 0); }
+    }
+    if (xs.length < S.idx.prob.min_train || !fin(comp[d])) return null;
+    const [a, b] = fitLogit(xs, ys);
+    return { h, p: 1 / (1 + Math.exp(-(a + b * comp[d]))), base: mean(ys), n: xs.length };
+  }
+  function probTilt(pr) {
+    const bt = S.idx.prob.backtest[String(pr.h)], e = S.idx.prob.edge, dlt = pr.p - pr.base;
+    if (!bt) return null;
+    if (dlt >= e) return `${pr.h} 天上涨概率比基准高 ${(dlt * 100).toFixed(0)} 个百分点：回测中这类日子之后实际上涨 ${pct(bt.high, false)}（同期全部日子 ${pct(bt.base, false)}）。`;
+    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 6 段这样的行情。`;
+    return `${pr.h} 天上涨概率与基准相差不到 ${(e * 100).toFixed(0)} 个百分点：没有明显的方向倾向。`;
+  }
 
   // ---------- 预计算 ----------
   function prepare() {
@@ -239,6 +275,8 @@
     const level = !risk || !fin(risk.gt30) ? "—" : risk.gt30 >= 0.3 ? "高" : risk.gt30 >= 0.1 ? "中" : "低";
     const levelColor = { 高: "var(--risk-high)", 中: "var(--risk-mid)", 低: "var(--risk-low)" }[level];
     const v30 = vol.ranges.find((x) => x.days === 30);
+    const probs = Object.fromEntries(S.idx.prob.horizons.map((h) => [h, upProb(d, h)]));
+    const p90 = probs[90], p30 = probs[30];
 
     $("#date").value = date;
     $("#prev").disabled = d <= S.e0;
@@ -262,8 +300,9 @@
         { swatch: levelColor || null }),
       tile("30 天波动（1σ）", v30 ? `±${((Math.exp(v30.sigma) - 1) * 100).toFixed(0)}%` : "—",
         v30 ? `${fmtP(v30.lo1)} ～ ${fmtP(v30.hi1)}（${vol.source.startsWith("DVOL") ? "DVOL" : "实现波动"}）` : null),
-      tile("短期倾向（参考）", view ? view.conclusion : conclusionOf(comp),
-        `综合分 ${sc(comp)}${view ? `，置信度${view.confidence}` : ""}；7 天内基本无效`)));
+      tile("90 天上涨概率（参考）", p90 ? pct(p90.p, false) : "—",
+        `${p90 ? `历史基准 ${pct(p90.base, false)}；` : ""}${p30 ? `30 天 ${pct(p30.p, false)}（基准 ${pct(p30.base, false)}，只作参考）；` : ""}`
+        + `短期倾向 ${view ? view.conclusion : conclusionOf(comp)}（综合分 ${sc(comp)}）`)));
 
     // 要点
     const bl = [];
@@ -273,6 +312,7 @@
       if (s.ep365 < S.idx.thresholds.min_episodes) bl.push(`⚠ 该状态在此之前只有 ${s.ep365} 段完整的一年后数据，统计参考价值有限。`);
       else bl.push(`天数多不等于独立样本多，${s.ep365} 段行情才是实际的样本量；周期规律在 ETF 时代可能变化。`);
     }
+    if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天不显著）。");
     if (view) view.notes.forEach((n) => bl.push(n));
     parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
 

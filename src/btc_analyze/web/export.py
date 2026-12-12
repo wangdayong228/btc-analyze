@@ -17,7 +17,7 @@ import pandas as pd
 
 from btc_analyze import config
 from btc_analyze.backtest import EVAL_START
-from btc_analyze.scoring import CONCLUSIONS, load_indicators, load_weights, regime
+from btc_analyze.scoring import CONCLUSIONS, load_indicators, load_weights, prob, regime
 from btc_analyze.scoring.components import COMPONENTS, LAYERS
 from btc_analyze.storage import Store, utcnow
 
@@ -89,6 +89,8 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
         "components": [{"key": c.key, "layer": c.layer, "label": c.label, "weight": float(cw.get(c.key, c.weight)),
                         "rule": c.rule} for c in COMPONENTS],
         "weights_version": winfo.get("version", ""),
+        "prob": {"horizons": list(prob.HORIZONS), "lam": prob.LAM, "min_train": prob.MIN_TRAIN, "edge": prob.EDGE,
+                 "backtest": {str(k): v for k, v in prob.BACKTEST.items()}},
     }
     _write(site_dir / "history.json", history)
     _write(site_dir / "index.json", index)

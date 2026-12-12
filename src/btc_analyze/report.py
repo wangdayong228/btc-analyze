@@ -9,7 +9,7 @@ import pandas as pd
 
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
-from btc_analyze.scoring import ScoreResult, conclusion, load_weights, regime
+from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime
 from btc_analyze.scoring.components import COMPONENTS, LAYERS
 from btc_analyze.storage import Store, utcnow
 
@@ -161,7 +161,7 @@ def _track_record(r: ScoreResult) -> list[str]:
             f"平均绝对涨跌 {x['平均绝对涨跌']:.0%}"
         parts.append(f"{x['期限']}后平均 {x['平均涨跌']:+.1%}，{up_txt}")
     return [f"- 历史上同为「{r.conclusion}」的 {int(mine['天数'].max())} 天：" + "；".join(parts)
-            + "。回测显示偏多结论有区分度，偏空结论 90 天命中率接近随机。"]
+            + "。偏多结论有区分度；偏空标签很少出现、命中率接近随机，判断偏空请看上面的 90 天上涨概率。"]
 
 
 def _states(r: ScoreResult) -> tuple[pd.Series, pd.DataFrame]:
@@ -190,7 +190,12 @@ def _transitions(c: float, t: float) -> list[str]:
     return out
 
 
-def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame, vol: dict, dr: pd.DataFrame) -> list[str]:
+def _prob_text(pr: dict) -> str:
+    return "—" if pr.get("p") is None else f"**{pr['p']:.0%}**（历史基准 {pr['base']:.0%}）"
+
+
+def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame, vol: dict, dr: pd.DataFrame,
+              probs: list[dict]) -> list[str]:
     row = r.layers.loc[r.date]
     key = states.iloc[-1]
     md = ["## 一句话结论"]
@@ -203,8 +208,9 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
     level = "—" if risk is None else ("高" if risk["gt30"] >= 0.3 else "中" if risk["gt30"] >= 0.1 else "低")
     v30 = next((x for x in vol.get("ranges", []) if x["days"] == 30), None)
     vtxt = f"±{(np.exp(v30['sigma']) - 1) * 100:.0f}%（1σ）" if v30 else "—"
+    p90 = next((x for x in probs if x["h"] == 90), {})
     md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌（>30%）风险：**{level}** ｜ 30 天波动 **{vtxt}** ｜ "
-              f"短期倾向（参考）：{r.conclusion}，置信度{r.confidence}")
+              f"90 天上涨概率（参考）：{_prob_text(p90)}")
     md.append("")
     s, a = st.loc[key], st.loc["all"]
     md.append(f"- 历史上处于「{name}」的 {int(s['days'])} 天（{int(s['episodes'])} 段）：之后 180 天上涨占比 {s['up180']:.0%}、平均 {s['mean180']:+.0%}；"
@@ -266,9 +272,33 @@ def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame) -> 
     return md + [""]
 
 
-def _short_term(r: ScoreResult) -> list[str]:
+def _prob_lines(probs: list[dict]) -> list[str]:
+    md = ["| 期限 | 上涨概率 | 历史基准 | 回测（2019 年起逐日样本外） |", "|---|---|---|---|"]
+    tilt = []
+    for x in sorted(probs, key=lambda x: -x["h"]):
+        bt = prob.BACKTEST.get(x["h"], {})
+        ev = f"技能分 {bt['bss']:+.0%}，" + ("明显好于基准" if bt["significant"] else "与基准差别不显著，只作参考") if bt else "—"
+        if x.get("p") is None:
+            md.append(f"| {x['h']} 天 | — | — | {ev} |")
+            continue
+        md.append(f"| {x['h']} 天 | **{x['p']:.0%}** | {x['base']:.0%} | {ev} |")
+        if x["h"] == 90 and bt:
+            d = x["p"] - x["base"]
+            if d >= prob.EDGE:
+                tilt.append(f"90 天上涨概率比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。")
+            elif d <= -prob.EDGE:
+                tilt.append(f"90 天上涨概率比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨只有 {bt['low']:.0%}"
+                            f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 6 段这样的行情。")
+            else:
+                tilt.append("90 天上涨概率与基准相差不到 10 个百分点：没有明显的方向倾向。")
+    return md + [""] + [f"- {t}" for t in tilt] + [
+        "- 概率由综合分经逻辑回归换算（只用当天已知结果的历史，每天重新估计），取代原来按结论标签统计的命中率："
+        "标签只有 5 档，偏空的日子大多被并进「中性」；按周期状态分格子统计在样本外反而更差（回测第 12 节）。"]
+
+
+def _short_term(r: ScoreResult, probs: list[dict]) -> list[str]:
     row = r.layers.loc[r.date]
-    md = ["## 短期倾向（参考）", "",
+    md = ["## 方向概率与短期倾向（参考）", ""] + _prob_lines(probs) + ["",
           f"综合分 **{row['composite']:+.2f}** → {r.conclusion}，置信度{r.confidence}。综合分与未来涨跌的相关性：7 天约 0.05（无效），"
           "90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。", ""]
     md += _track_record(r)
@@ -279,7 +309,7 @@ def _short_term(r: ScoreResult) -> list[str]:
     return md
 
 
-def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float) -> dict:
+def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float, probs: list[dict]) -> dict:
     """网页用的结构化内容（存进 daily_reports.detail.view）：只放无法从历史分数重算的部分。"""
     d = r.date
     cw = load_weights()[0]
@@ -301,6 +331,7 @@ def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float
         "scenarios": [x[2:] if x.startswith("- ") else x for x in _scenarios(r, close)],
         "stale": [{"name": META.get(k, ("", k))[1], "date": f"{v:%Y-%m-%d}"} for k, v in sorted(stale.items())],
         "weights_version": r.weights_info.get("version", ""), "layer_weights": dict(r.layer_weights),
+        "prob": [{"h": x["h"], "p": x.get("p"), "base": x.get("base")} for x in probs],
     }
 
 
@@ -320,11 +351,12 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     vol = regime.vol_ranges(r.indicators, r.indicators["price"], d, close)
     from btc_analyze.backtest import EVAL_START
     dr = regime.drawdown_risk(r.layers["C"].iloc[:-1].loc[EVAL_START:], r.indicators["price"])
-    md += _headline(r, close, states, st, vol, dr)
+    probs = prob.up_probability(r.layers["composite"], r.indicators["price"], d, EVAL_START)
+    md += _headline(r, close, states, st, vol, dr, probs)
     md.append("")
     md += _cycle_section(r, states, st)
     md += _risk_section(r, close, vol, dr)
-    md += _short_term(r)
+    md += _short_term(r, probs)
     md.append("---")
     md.append("")
     md.append("以下为明细。")
@@ -332,69 +364,6 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
 
     # 1. 周期层
     md.append(f"## 1. 周期层（得分 {_sc(row['C'])}）")
-    i0 = len(md)
-    md.append(f"- 距 {int(g('halving_cycle')) if np.isfinite(g('halving_cycle')) else ''} 年减半 {fmt('days_since_halving', g('days_since_halving'))} 天（第 {fmt('months_since_halving', g('months_since_halving'))} 个月）；"
-              f"距历史高点 {fmt('ath', g('ath'))} 已 {fmt('days_since_ath', g('days_since_ath'))} 天，回撤 {fmt('drawdown_from_ath', g('drawdown_from_ath'))}")
-    ov = store.con.execute("SELECT * FROM halving_overlay").df()
-    hs = halving.summary(ov, "month_last") if not ov.empty else {}
-    if hs:
-        hist = " / ".join(f"{h['cycle']} 轮 {h['value_at_offset']:.2f}" for h in hs["history"] if h["value_at_offset"] is not None)
-        later = " / ".join(f"{h['cycle']} 轮 {h['change_6']:+.2f}" for h in hs["history"] if h.get("change_6") is not None)
-        md.append(f"- MVRV 减半叠加（v2，月末值）：本轮减半后第 {hs['offset']} 月 MVRV = {hs['value']:.2f}；历史同期 {hist}；"
-                  f"历史各轮此后 6 个月 MVRV 变化 {later}")
-    lines = []
-    for k, label in (("wma_200", "200 周均线"), ("realized_price", "已实现价格"), ("sth_realized_price", "STH 成本"),
-                     ("lth_realized_price", "LTH 成本"), ("cvdd", "CVDD"), ("balanced_price", "Balanced 价格")):
-        v = g(k)
-        if np.isfinite(v):
-            lines.append(f"{label} {_p(v)}（{(close / v - 1) * 100:+.1f}%）")
-    md.append("- 价格 vs 成本线：" + "；".join(lines))
-    cd = r.indicators["chip_density_5pct"].dropna() if "chip_density_5pct" in r.indicators else pd.Series(dtype=float)
-    if len(cd):
-        sma = cd.tail(7).mean()
-        note = "（数据不足 7 天，暂按已有天数平均）" if len(cd) < 7 else ""
-        md.append(f"- 筹码集中度 ±5%：{cd.iloc[-1]:.2f}%，7 日均 {sma:.2f}%{note}")
-    bullets = {"C": [x[2:] for x in md[i0:] if x.startswith("- ")]}
-    md.append("")
-    md += _component_table("C", r, stale)
-    md.append("")
-
-    # 2. 趋势层
-    lv = r.structure["levels"]
-    md.append(f"## 2. 趋势层（得分 {_sc(row['T'])}）")
-    i0 = len(md)
-    md.append(f"- 均线：200 日均线 {_p(g('ma_200d'))}，牛市支撑带 20 周 SMA {_p(g('sma_20w'))} / 21 周 EMA {_p(g('ema_21w'))}，200 周均线 {_p(g('wma_200'))}")
-    bullets["T"] = [x[2:] for x in md[i0:] if x.startswith("- ")]
-    md.append("")
-    md += _component_table("T", r, stale)
-    md.append("")
-
-    # 3. 结构层
-    md.append(f"## 3. 结构层（得分 {_sc(row['S'])}）")
-    i0 = len(md)
-    for level in ("1w", "1d", "4h"):
-        st = lv.get(level)
-        if not st or "last_zs" not in st:
-            continue
-        z = st["last_zs"]
-        sig = st.get("recent_signals", [])
-        last_sig = f"；最近买卖点 {sig[-1]['kind']} {_p(sig[-1]['price'])}（{str(sig[-1]['time'])[:10]}）" if sig else ""
-        md.append(f"- 缠论（{LEVEL_NAMES[level]}）：中枢 [{_p(z['zd'])}, {_p(z['zg'])}]，现价在{st['position']}，{st['trend']}{last_sig}")
-    for level in ("1w", "1d", "4h"):
-        counts = r.structure.get("waves", {}).get(level, [])
-        if not counts:
-            continue
-        for i, c in enumerate(counts):
-            pts = " ".join(f"{p['label']}:{_p(p['price'])}" for p in c["points"])
-            inval = f"，失效价 {_p(c['invalidation'])}" if c.get("invalidation") else ""
-            md.append(f"- 波浪（{LEVEL_NAMES[level]}{'主计数' if i == 0 else '备选'}）：{c['position']}（{pts}{inval}）")
-    bullets["S"] = [x[2:] for x in md[i0:] if x.startswith("- ")]
-    md.append("")
-    md += _component_table("S", r, stale)
-    md.append("")
-
-    # 4. 资金情绪层
-    md.append(f"## 4. 资金情绪层（得分 {_sc(row['F'])}）")
     md.append("- ETF 净流入：未接入数据源。")
     bullets["F"] = ["ETF 净流入：未接入数据源。"]
     md.append("")
@@ -433,7 +402,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         "texts": r.latest_text, "notes": r.notes,
         "coverage": {l: float(row[f"{l}_coverage"]) for l in LAYERS},
         "vol": {k: v for k, v in vol.items() if k != "ranges"} | {"ranges": vol.get("ranges", [])},
-        "view": _view(store, r, stale, bullets, close),
+        "view": _view(store, r, stale, bullets, close, probs),
     }
     rec = {
         "data_date": d.date(), "generated_at": utcnow(), "close": close, "composite": float(row["composite"]),
