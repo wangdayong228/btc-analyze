@@ -1,0 +1,48 @@
+# ---- Python ----
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ---- 本地配置与密钥（以后接入需要 key 的数据源时放 .env，示例放 .env.example）----
+.env
+.env.*
+!.env.example
+
+# ---- 编辑器与系统 ----
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+._*
+
+# ---- Claude Code：共享的 launch.json 入库，个人设置不入库 ----
+.claude/settings.local.json
+
+# ---- 数据：采集结果、数据库、日志、日报、网页数据都可重建，不入库 ----
+# 指定 BTC_DATA_DIR 到项目内其他位置时也不要误提交数据库
+*.duckdb
+*.duckdb.wal
+data/*
+
+# 回测报告入库：README 和 scoring/weights.json 的权重依据都引用它
+!data/backtest/
+data/backtest/*
+!data/backtest/*.md
+
+# 手动导出的 LookNode CSV 不入库，只保留目录结构
+!data/manual/
+data/manual/*
+!data/manual/looknode/
+data/manual/looknode/*
+!data/manual/looknode/.gitkeep

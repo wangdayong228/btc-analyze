@@ -1,0 +1,7 @@
+# 统一换行为 LF；shell 脚本在 CRLF 下会直接运行失败
+* text=auto eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+
+*.duckdb binary
+*.gz binary

@@ -1,0 +1,663 @@
+/* BTC 周期日报网页。
+ * 数据：/data/index.json（元数据）、/data/history.json（逐日序列）、/data/reports/<日期>.json（存档日报）。
+ * 任意日期的周期状态、回撤风险、波动区间都按 scoring/regime.py 的规则在浏览器里重算，
+ * 且只用所选日期之前已经走完的行情（与 Python 版在最新日期上结果一致）。
+ * 所有来自数据的文字都用 textContent 写入。
+ */
+(() => {
+  "use strict";
+
+  const DAY = 86400000;
+  const $ = (s) => document.querySelector(s);
+  const S = { idx: null, hist: null, n: 0, sel: 0, e0: 0, reports: new Map(), range: "all" };
+
+  // ---------- 小工具 ----------
+  function el(tag, attrs = {}, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "style") e.style.cssText = v;
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+      else e.setAttribute(k, v === true ? "" : v);
+    }
+    for (const k of kids.flat()) {
+      if (k == null || k === false) continue;
+      e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+    }
+    return e;
+  }
+  // 只支持 **粗体**，其余按纯文本
+  function rich(text) {
+    const f = document.createDocumentFragment();
+    String(text).split("**").forEach((part, i) => f.append(i % 2 ? el("strong", {}, part) : document.createTextNode(part)));
+    return f;
+  }
+  const svgNS = "http://www.w3.org/2000/svg";
+  function sv(tag, attrs = {}, text) {
+    const e = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  const fin = (x) => x != null && Number.isFinite(x);
+  const fmtP = (x) => (fin(x) ? Math.round(x).toLocaleString("en-US") : "—");
+  const pct = (x, signed = true, nd = 0) => (fin(x) ? `${signed && x > 0 ? "+" : ""}${(x * 100).toFixed(nd)}%` : "—");
+  const sc = (x) => (fin(x) ? `${x > 0 ? "+" : ""}${x.toFixed(2)}` : "—");
+  const signCls = (x) => (fin(x) ? (x > 0 ? "pos" : x < 0 ? "neg" : "") : "");
+  const dstr = (i) => new Date(S.t0 + i * DAY).toISOString().slice(0, 10);
+  const didx = (s) => Math.round((Date.parse(s + "T00:00:00Z") - S.t0) / DAY);
+  const stVar = (k) => `var(--st-${k})`;
+
+  // ---------- 规则（与 scoring/regime.py 一致） ----------
+  function classify(c, t) {
+    const th = S.idx.thresholds;
+    if (!fin(c) || !fin(t)) return null;
+    if (c >= th.c_cheap) return t <= th.t_down ? "bottom" : "recovery";
+    if (c <= th.c_expensive) return t >= th.t_up ? "bull_late" : "topping";
+    if (t >= th.t_up) return "bull_mid";
+    if (t <= th.t_down) return "downtrend";
+    return "range";
+  }
+  function riskBucket(c) { // pd.cut：右闭区间
+    if (!fin(c)) return null;
+    const b = S.idx.risk_bins;
+    for (let k = 0; k < b.length; k++) if (c <= b[k]) return k;
+    return b.length;
+  }
+  function conclusionOf(x) {
+    if (!fin(x)) return "数据不足";
+    for (const [th, name] of S.idx.conclusions) if (x >= th) return name;
+    return "—";
+  }
+  function episodes(list, gap = 60) {
+    let n = 0, prev = null;
+    for (const i of list) { if (prev == null || i - prev > gap) n++; prev = i; }
+    return n;
+  }
+  function quantile(sorted, q) { // pandas 线性插值
+    if (!sorted.length) return NaN;
+    const p = (sorted.length - 1) * q, lo = Math.floor(p), hi = Math.ceil(p);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (p - lo);
+  }
+  const mean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN);
+
+  // ---------- 预计算 ----------
+  function prepare() {
+    const H = S.hist, n = H.price.length;
+    S.n = n;
+    S.t0 = Date.parse(H.start + "T00:00:00Z");
+    S.e0 = Math.max(0, didx(S.idx.eval_start));
+    const C = H.layers.C, T = H.layers.T;
+    S.state = Array.from({ length: n }, (_, i) => classify(C[i], T[i]));
+    const lp = H.price.map((p) => (fin(p) && p > 0 ? Math.log(p) : NaN));
+    S.lp = lp;
+    S.fwd = {};
+    for (const h of [7, 30, 90, 180, 365]) S.fwd[h] = lp.map((v, i) => (i + h < n ? lp[i + h] - v : NaN));
+    // 未来 90 天最大回撤（≤ 0）
+    S.dd90 = new Array(n).fill(NaN);
+    for (let i = 0; i + 90 < n; i++) {
+      let m = Infinity;
+      for (let j = i + 1; j <= i + 90; j++) if (H.price[j] < m) m = H.price[j];
+      S.dd90[i] = Math.min(0, m / H.price[i] - 1);
+    }
+    // 90 天实现波动（年化，样本标准差）
+    const r = lp.map((v, i) => (i ? v - lp[i - 1] : NaN));
+    S.rv90 = new Array(n).fill(NaN);
+    S.rv30 = new Array(n).fill(NaN);
+    for (const [w, out] of [[90, S.rv90], [30, S.rv30]]) {
+      for (let i = w; i < n; i++) {
+        let s = 0, s2 = 0, k = 0;
+        for (let j = i - w + 1; j <= i; j++) if (fin(r[j])) { s += r[j]; s2 += r[j] * r[j]; k++; }
+        if (k === w) out[i] = Math.sqrt(Math.max(0, (s2 - (s * s) / k) / (k - 1)) * 365);
+      }
+    }
+  }
+
+  // ---------- 截至所选日期的统计 ----------
+  function stateStats(d) {
+    const rows = {};
+    const keys = S.idx.states.map((s) => s.key);
+    const groups = Object.fromEntries(keys.map((k) => [k, []]));
+    const all = [];
+    for (let i = S.e0; i < d; i++) { const k = S.state[i]; if (k) { groups[k].push(i); all.push(i); } }
+    const one = (list) => {
+      const r = { days: list.length, episodes: episodes(list) };
+      for (const h of [90, 180, 365]) {
+        const ok = list.filter((i) => i + h <= d && fin(S.fwd[h][i]));
+        const f = ok.map((i) => S.fwd[h][i]);
+        r[`n${h}`] = f.length;
+        r[`up${h}`] = f.length ? f.filter((x) => x > 0).length / f.length : NaN;
+        r[`mean${h}`] = f.length ? Math.exp(mean(f)) - 1 : NaN;
+        r[`ep${h}`] = episodes(ok);
+      }
+      const dd = list.filter((i) => i + 90 <= d && fin(S.dd90[i])).map((i) => S.dd90[i]);
+      r.dd_median = quantile([...dd].sort((a, b) => a - b), 0.5);
+      r.dd_gt30 = dd.length ? dd.filter((x) => x < -0.3).length / dd.length : NaN;
+      return r;
+    };
+    for (const k of keys) rows[k] = one(groups[k]);
+    rows.all = one(all);
+    return rows;
+  }
+  function drawdownRisk(d) {
+    const C = S.hist.layers.C, nb = S.idx.risk_labels.length;
+    const g = Array.from({ length: nb }, () => []);
+    for (let i = S.e0; i < d; i++) {
+      const b = riskBucket(C[i]);
+      if (b != null && i + 90 <= d && fin(S.dd90[i])) g[b].push(S.dd90[i]);
+    }
+    let allDd = [];
+    for (let i = S.e0; i < d; i++) if (S.state[i] && i + 90 <= d && fin(S.dd90[i])) allDd.push(S.dd90[i]);
+    return {
+      rows: g.map((a, k) => {
+        const s = [...a].sort((x, y) => x - y);
+        return { label: S.idx.risk_labels[k], days: a.length, median: quantile(s, 0.5), p10: quantile(s, 0.1),
+                 gt20: a.length ? a.filter((x) => x < -0.2).length / a.length : NaN,
+                 gt30: a.length ? a.filter((x) => x < -0.3).length / a.length : NaN };
+      }),
+      allGt30: allDd.length ? allDd.filter((x) => x < -0.3).length / allDd.length : NaN,
+    };
+  }
+  function volRanges(d, close) {
+    const dv = S.hist.dvol, useD = fin(dv[d]);
+    const sig = useD ? dv : S.rv90;
+    const sigma = sig[d];
+    const out = { source: useD ? "DVOL（Deribit 30 天隐含波动）" : "90 天实现波动", sigma, rv30: S.rv30[d], ranges: [] };
+    if (!fin(sigma)) return out;
+    for (const h of [7, 30]) {
+      const s = sigma * Math.sqrt(h / 365);
+      let n = 0, h1 = 0, h2 = 0;
+      for (let i = 0; i < d; i++) {
+        if (i + h > d || !fin(sig[i]) || !fin(S.fwd[h][i])) continue;
+        const z = Math.abs(S.fwd[h][i] / (sig[i] * Math.sqrt(h / 365)));
+        n++; if (z <= 1) h1++; if (z <= 2) h2++;
+      }
+      out.ranges.push({ days: h, sigma: s, lo1: close * Math.exp(-s), hi1: close * Math.exp(s),
+                        lo2: close * Math.exp(-2 * s), hi2: close * Math.exp(2 * s),
+                        hit1: n ? h1 / n : NaN, hit2: n ? h2 / n : NaN, n });
+    }
+    return out;
+  }
+  function stateName(k) { return k ? S.idx.states.find((s) => s.key === k).name : "—"; }
+  function transitions(c, t) {
+    const th = S.idx.thresholds, nm = (k) => stateName(k), out = [];
+    if (c >= th.c_cheap) out.push(`周期层降到 ${th.c_cheap} 以下（价格回升或估值指标回到中性）→ ${nm(classify(0, t))}`);
+    else if (c <= th.c_expensive) out.push(`周期层回到 ${th.c_expensive} 以上 → ${nm(classify(0, t))}`);
+    else out.push(`周期层升到 ${th.c_cheap} 以上 → ${nm(classify(1, t))}；降到 ${th.c_expensive} 以下 → ${nm(classify(-1, t))}`);
+    if (t <= th.t_down) out.push(`趋势层回到 ${th.t_down} 以上（如收复 200 日均线、道氏结构转为震荡或上升）→ ${nm(classify(c, 0))}`);
+    else if (t >= th.t_up) out.push(`趋势层跌破 ${th.t_up} → ${nm(classify(c, 0))}`);
+    else out.push(`趋势层升到 ${th.t_up} 以上 → ${nm(classify(c, 1))}；降到 ${th.t_down} 以下 → ${nm(classify(c, -1))}`);
+    return out;
+  }
+
+  // ---------- 数据加载 ----------
+  async function getJSON(url) {
+    const r = await fetch(url, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`${url}：HTTP ${r.status}`);
+    return r.json();
+  }
+  async function loadReport(date) {
+    if (!S.idx.report_dates.includes(date)) return null;
+    if (!S.reports.has(date)) S.reports.set(date, getJSON(`/data/reports/${date}.json`).catch(() => null));
+    return S.reports.get(date);
+  }
+  async function load() {
+    S.idx = await getJSON("/data/index.json");
+    S.hist = await getJSON("/data/history.json");
+    S.reports.clear();
+    prepare();
+  }
+
+  // ---------- 渲染 ----------
+  function tile(label, value, detail, { hero = false, swatch = null } = {}) {
+    return el("div", { class: "tile" },
+      el("div", { class: "label" }, label),
+      el("div", { class: `value${hero ? " hero-figure" : ""}` }, swatch ? el("span", { class: "swatch", style: `background:${swatch}` }) : null, value),
+      detail ? el("div", { class: "detail" }, detail) : null);
+  }
+
+  function table(head, rows, { numCols = [] } = {}) {
+    const t = el("table", {},
+      el("thead", {}, el("tr", {}, head.map((h, j) => el("th", { class: numCols.includes(j) ? "num" : null }, h)))),
+      el("tbody", {}, rows));
+    return el("div", { class: "table-wrap" }, t);
+  }
+
+  async function render() {
+    const d = S.sel, H = S.hist, date = dstr(d);
+    const app = $("#app");
+    const rep = await loadReport(date);
+    if (S.sel !== d) return; // 已切换到别的日期
+    const view = rep && rep.view;
+    const C = H.layers.C[d], T = H.layers.T[d], comp = H.layers.composite[d];
+    const key = S.state[d];
+    const close = rep && fin(rep.close) ? rep.close : H.price[d];
+    const st = stateStats(d), dr = drawdownRisk(d), vol = volRanges(d, close);
+    const bucket = riskBucket(C);
+    const risk = bucket != null ? dr.rows[bucket] : null;
+    const level = !risk || !fin(risk.gt30) ? "—" : risk.gt30 >= 0.3 ? "高" : risk.gt30 >= 0.1 ? "中" : "低";
+    const levelColor = { 高: "var(--risk-high)", 中: "var(--risk-mid)", 低: "var(--risk-low)" }[level];
+    const v30 = vol.ranges.find((x) => x.days === 30);
+
+    $("#date").value = date;
+    $("#prev").disabled = d <= S.e0;
+    $("#next").disabled = d >= S.n - 1;
+    $("#archived").value = rep ? date : "";
+    if (location.hash.slice(1) !== date) history.replaceState(null, "", `#${date}`);
+    document.title = `BTC 周期日报 ${date}`;
+
+    const parts = [];
+    parts.push(el("div", { class: "banner" },
+      el("strong", {}, `${date}（UTC 收盘）`), `　收盘 ${fmtP(close)}　`,
+      rep ? `存档日报，生成于 ${rep.generated_at}` :
+        "该日没有存档日报：周期状态、分数、风险和波动按当时数据重算；关键位、情景和子项原始值只有存档日报才有。"));
+
+    // 一句话结论
+    const stInfo = key ? S.idx.states.find((s) => s.key === key) : null;
+    parts.push(el("div", { class: "hero" },
+      tile("周期状态", stInfo ? stInfo.name : "数据不足", stInfo ? stInfo.desc : null, { hero: true, swatch: key ? stVar(key) : null }),
+      tile("90 天深跌（>30%）风险", level,
+        risk ? `周期层「${risk.label}」档：历史上跌超 30% 的比例 ${pct(risk.gt30, false)}（全部日子 ${pct(dr.allGt30, false)}）` : null,
+        { swatch: levelColor || null }),
+      tile("30 天波动（1σ）", v30 ? `±${((Math.exp(v30.sigma) - 1) * 100).toFixed(0)}%` : "—",
+        v30 ? `${fmtP(v30.lo1)} ～ ${fmtP(v30.hi1)}（${vol.source.startsWith("DVOL") ? "DVOL" : "实现波动"}）` : null),
+      tile("短期倾向（参考）", view ? view.conclusion : conclusionOf(comp),
+        `综合分 ${sc(comp)}${view ? `，置信度${view.confidence}` : ""}；7 天内基本无效`)));
+
+    // 要点
+    const bl = [];
+    if (key) {
+      const s = st[key], a = st.all;
+      bl.push(`截至该日，历史上处于「${stName(key)}」的 ${s.days} 天（${s.episodes} 段）：之后 180 天上涨占比 ${pct(s.up180, false)}、平均 ${pct(s.mean180)}；365 天上涨占比 ${pct(s.up365, false)}、平均 ${pct(s.mean365)}（${s.ep365} 段）。全部日子分别为 ${pct(a.up180, false)} / ${pct(a.up365, false)}。`);
+      if (s.ep365 < S.idx.thresholds.min_episodes) bl.push(`⚠ 该状态在此之前只有 ${s.ep365} 段完整的一年后数据，统计参考价值有限。`);
+      else bl.push(`天数多不等于独立样本多，${s.ep365} 段行情才是实际的样本量；周期规律在 ETF 时代可能变化。`);
+    }
+    if (view) view.notes.forEach((n) => bl.push(n));
+    parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
+
+    // 事后回看
+    const hs = [];
+    for (const h of [30, 90, 180, 365]) {
+      if (d + h < S.n) hs.push([`${h} 天后`, `${fmtP(H.price[d + h])}`, pct(H.price[d + h] / close - 1, true, 1)]);
+    }
+    if (hs.length) {
+      const rows = hs.map(([a, b, c]) => el("tr", {}, el("td", {}, a), el("td", { class: "num" }, b), el("td", { class: `num ${c.startsWith("+") ? "pos" : c.startsWith("-") ? "neg" : ""}` }, c)));
+      const extra = [];
+      if (fin(S.dd90[d]) && d + 90 < S.n) extra.push(`之后 90 天最大回撤 ${pct(S.dd90[d], true, 1)}。`);
+      if (v30 && d + 30 < S.n) {
+        const p = H.price[d + 30];
+        extra.push(`30 天后价格 ${fmtP(p)}，${p >= v30.lo1 && p <= v30.hi1 ? "落在 ±1σ 区间内" : p >= v30.lo2 && p <= v30.hi2 ? "落在 ±1σ 之外、±2σ 之内" : "落在 ±2σ 之外"}。`);
+      }
+      parts.push(el("div", { class: "card" }, el("h2", {}, "事后回看（当天无法知道，仅用于复盘）"),
+        table(["期限", "价格", "相对当日"], rows, { numCols: [1, 2] }),
+        extra.length ? el("p", { class: "hint" }, extra.join(" ")) : null));
+    }
+
+    // 图表
+    parts.push(chartCard());
+
+    // 周期状态表
+    const since = (() => {
+      if (!key) return null;
+      let j = d - 1;
+      while (j >= S.e0 && S.state[j] === key) j--;
+      if (j < S.e0) return null;
+      return { since: j + 1, prev: S.state[j] };
+    })();
+    const th = S.idx.thresholds;
+    const stRows = [...S.idx.states.map((s) => s.key), "all"].map((k) => {
+      const x = st[k];
+      const nm = k === "all" ? "全部日子" : stateName(k);
+      return el("tr", { class: k === key ? "current" : null },
+        el("td", {}, el("span", { class: "pill" }, k === "all" ? null : el("span", { class: "swatch", style: `background:${stVar(k)}` }), nm)),
+        el("td", { class: "num" }, k === "all" ? "" : x.episodes),
+        el("td", { class: "num" }, pct(x.up180, false)), el("td", { class: `num ${signCls(x.mean180)}` }, pct(x.mean180)),
+        el("td", { class: "num" }, pct(x.up365, false)), el("td", { class: `num ${signCls(x.mean365)}` }, pct(x.mean365)),
+        el("td", { class: "num" }, k === "all" ? "" : x.ep365),
+        el("td", { class: "num" }, pct(x.dd_gt30, false)));
+    });
+    parts.push(el("div", { class: "card" }, el("h2", {}, "周期状态"),
+      el("p", {}, `周期层 `, el("strong", {}, sc(C)), `（≥ ${th.c_cheap} 低估，≤ ${th.c_expensive} 偏贵）× 趋势层 `, el("strong", {}, sc(T)),
+        `（≥ ${th.t_up} 向上，≤ ${th.t_down} 向下）。`,
+        since ? `当前状态自 ${dstr(since.since)} 起已持续 ${d - since.since + 1} 天，之前是「${stateName(since.prev)}」。` : ""),
+      key ? el("h3", {}, "状态如何变化") : null,
+      key ? el("ul", { class: "bul" }, transitions(C, T).map((x) => el("li", {}, x))) : null,
+      el("h3", {}, "各状态在此之前的历史表现（2015-07 起）"),
+      table(["状态", "段数", "180 天上涨", "180 天均值", "365 天上涨", "365 天均值", "365 天段数", "90 天内跌超 30%"], stRows, { numCols: [1, 2, 3, 4, 5, 6, 7] }),
+      el("p", { class: "hint" }, "段数：相隔 60 天以上算新的一段，同一段里的日子高度相关，段数才接近独立样本数。")));
+
+    // 风险与波动
+    const drRows = dr.rows.map((x, k) => el("tr", { class: k === bucket ? "current" : null },
+      el("td", {}, x.label), el("td", { class: "num" }, x.days), el("td", { class: "num" }, pct(x.median)),
+      el("td", { class: "num" }, pct(x.p10)), el("td", { class: "num" }, pct(x.gt20, false)), el("td", { class: "num" }, pct(x.gt30, false))));
+    const vRows = vol.ranges.map((x) => el("tr", {},
+      el("td", {}, `${x.days} 天`), el("td", { class: "num" }, `${fmtP(x.lo1)} ～ ${fmtP(x.hi1)}`),
+      el("td", { class: "num" }, `${fmtP(x.lo2)} ～ ${fmtP(x.hi2)}`), el("td", { class: "num" }, pct(x.hit1, false)), el("td", { class: "num" }, pct(x.hit2, false))));
+    const kl = view ? view.key_levels : null;
+    let inside = null;
+    if (kl && v30) {
+      const lv = [...kl.resistances, ...kl.supports].filter((c) => c.price >= v30.lo1 && c.price <= v30.hi1).sort((a, b) => a.price - b.price);
+      if (lv.length) inside = "30 天 ±1σ 区间内的关键位：" + lv.map((c) => `${fmtP(c.price)}（${c.sources[0]}）`).join("、");
+    }
+    parts.push(el("div", { class: "grid2" },
+      el("div", { class: "card" }, el("h2", {}, "未来 90 天最大回撤（按周期层分档）"),
+        table(["周期层分档", "天数", "中位数", "最差 10%", "跌超 20%", "跌超 30%"], drRows, { numCols: [1, 2, 3, 4, 5] }),
+        el("p", { class: "hint" }, "只统计所选日期之前、已走完 90 天的日子。")),
+      el("div", { class: "card" }, el("h2", {}, "波动区间"),
+        el("p", { class: "hint", style: "margin:0 0 8px" }, `${vol.source}，年化 ${pct(vol.sigma, false)}；近 30 天实现波动 ${pct(vol.rv30, false)}`),
+        vRows.length ? table(["期限", "±1σ 区间", "±2σ 区间", "历史落在 ±1σ 内", "±2σ 内"], vRows, { numCols: [1, 2, 3, 4] }) : el("p", { class: "muted" }, "缺少波动数据"),
+        inside ? el("p", { class: "hint" }, inside) : null,
+        el("p", { class: "hint" }, "BTC 有肥尾，±2σ 之外的大波动比正态分布更常见；DVOL 区间历史上校准良好，实现波动区间偏窄。"))));
+
+    // 各层与子项
+    const layerRows = S.idx.layers.map((l) => el("tr", {},
+      el("td", {}, `${l.name} ${l.key}`), el("td", { class: `num ${signCls(H.layers[l.key][d])}` }, sc(H.layers[l.key][d])),
+      el("td", { class: "num" }, pct(l.weight, false))));
+    layerRows.push(el("tr", { class: "current" }, el("td", {}, "综合分"), el("td", { class: "num" }, sc(comp)), el("td", { class: "num" }, conclusionOf(comp))));
+    const compByKey = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : {};
+    const layerCards = S.idx.layers.map((l) => {
+      const rows = S.idx.components.filter((c) => c.layer === l.key && H.components[c.key]).map((c) => {
+        const v = H.components[c.key][d], vc = compByKey[c.key];
+        return el("tr", {},
+          el("td", {}, c.label),
+          el("td", {}, vc ? vc.text : el("span", { class: "muted" }, "—")),
+          el("td", { class: `num ${signCls(v)}` }, fin(v) ? sc(v) : "缺数据"),
+          el("td", { class: "num" }, c.weight === 0 ? el("span", { class: "tag", title: "回测无效，只作参考展示" }, "不计分") : c.weight));
+      });
+      const bullets = view && view.bullets && view.bullets[l.key];
+      return el("div", { class: "card" }, el("h2", {}, `${l.name}（${sc(H.layers[l.key][d])}）`),
+        bullets && bullets.length ? el("ul", { class: "bul" }, bullets.map((b) => el("li", {}, rich(b)))) : null,
+        table(["子项", "当前值", "分数", "权重"], rows, { numCols: [2, 3] }));
+    });
+    parts.push(el("div", { class: "card" }, el("h2", {}, "各层得分"),
+      table(["层", "得分", "权重"], layerRows, { numCols: [1, 2] }),
+      view && view.track_record.length ? el("ul", { class: "bul", style: "margin-top:10px" }, view.track_record.map((x) => el("li", {}, rich(x.replace(/^- /, ""))))) : null,
+      el("p", { class: "hint" }, `权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
+    parts.push(el("div", { class: "grid2" }, layerCards));
+
+    // 关键位与情景（仅存档日报）
+    if (view) {
+      const lvRows = [
+        ...view.key_levels.resistances.map((c, i) => [`R${i + 1}`, c]),
+        ...view.key_levels.supports.map((c, i) => [`S${i + 1}`, c]),
+      ].map(([n, c]) => el("tr", {}, el("td", {}, n), el("td", { class: "num" }, fmtP(c.price)),
+        el("td", { class: `num ${signCls(c.distance_pct)}` }, `${c.distance_pct > 0 ? "+" : ""}${c.distance_pct.toFixed(1)}%`),
+        el("td", { class: "num" }, c.score), el("td", {}, c.sources.slice(0, 4).join("、"))));
+      parts.push(el("div", { class: "grid2" },
+        el("div", { class: "card levels" }, el("h2", {}, "关键位"), table(["", "价位", "距现价", "分数", "来源"], lvRows, { numCols: [1, 2, 3] })),
+        el("div", { class: "card" }, el("h2", {}, "情景"), el("ul", { class: "bul" }, view.scenarios.map((x) => el("li", {}, rich(x)))),
+          view.stale.length ? el("p", { class: "hint" }, "数据滞后（已沿用最近值）：" + view.stale.map((s) => `${s.name}（${s.date.slice(5)}）`).join("、")) : null)));
+      parts.push(el("div", { class: "card" }, el("details", {}, el("summary", {}, "日报原文（Markdown）"), el("pre", { class: "md" }, rep.markdown))));
+    }
+
+    app.replaceChildren(...parts);
+    drawChart();
+  }
+  const stName = stateName;
+
+  // ---------- 图表 ----------
+  const RANGES = [["all", "全部"], ["4y", "4 年"], ["1y", "1 年"], ["180d", "180 天"]];
+  function chartCard() {
+    const seg = el("div", { class: "seg", role: "group", "aria-label": "时间范围" },
+      RANGES.map(([k, label]) => el("button", { type: "button", "aria-pressed": String(S.range === k), onclick: () => { S.range = k; render(); } }, label)));
+    const legend = el("div", { class: "legend" },
+      S.idx.states.map((s) => el("span", {}, el("span", { class: "swatch", style: `background:${stVar(s.key)}` }, ), s.name)));
+    return el("div", { class: "card" },
+      el("div", { class: "chart-head" }, el("h2", { style: "margin:0" }, "价格、周期状态与两层得分"), seg),
+      legend,
+      el("div", { class: "chart-wrap" }, sv("svg", { id: "chart", role: "img", "aria-label": "BTC 价格（对数坐标）、每日周期状态、周期层与趋势层得分" })),
+      el("p", { class: "hint" }, "点击图表选择日期；← / → 逐日切换。价格为对数坐标；色带为当天的周期状态。"));
+  }
+
+  function windowRange() {
+    const spans = { all: Infinity, "4y": 4 * 365, "1y": 365, "180d": 180 };
+    const span = spans[S.range];
+    const lo0 = S.e0, hi0 = S.n - 1;
+    if (!Number.isFinite(span) || span >= hi0 - lo0) return [lo0, hi0];
+    let hi = Math.min(hi0, Math.max(S.sel + Math.round(span * 0.25), lo0 + span));
+    let lo = Math.max(lo0, hi - span);
+    return [lo, hi];
+  }
+
+  function niceLogTicks(lo, hi) {
+    const out = [];
+    for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++) {
+      for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v >= lo && v <= hi) out.push(v); }
+    }
+    if (out.length > 8) return out.filter((v) => String(v)[0] === "1");
+    if (out.length < 3) {
+      const step = niceStep((hi - lo) / 4), res = [];
+      for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) res.push(v);
+      return res;
+    }
+    return out;
+  }
+  function niceStep(x) {
+    const e = 10 ** Math.floor(Math.log10(x)), f = x / e;
+    return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * e;
+  }
+  const fmtTick = (v) => (v >= 1e6 ? `${v / 1e6}M` : v >= 1e4 ? `${v / 1e3}K` : v.toLocaleString("en-US"));
+
+  function drawChart() {
+    const svg = document.getElementById("chart");
+    if (!svg) return;
+    const W = Math.max(320, svg.parentNode.clientWidth);
+    const H = S.hist, [i0, i1] = windowRange();
+    const narrow = W < 600;
+    const ml = 52, mr = narrow ? 40 : 76;
+    const P = { y: 24, h: narrow ? 180 : 240 };
+    const ST = { y: P.y + P.h + 8, h: 12 };
+    const CC = { y: ST.y + ST.h + 22, h: 96 };
+    const TT = { y: CC.y + CC.h + 22, h: 96 };
+    const AX = TT.y + TT.h;
+    const Ht = AX + 22;
+    svg.setAttribute("viewBox", `0 0 ${W} ${Ht}`);
+    svg.setAttribute("height", Ht);
+    svg.replaceChildren();
+    const pw = W - ml - mr;
+    const x = (i) => ml + ((i - i0) / Math.max(1, i1 - i0)) * pw;
+    const inv = (px) => Math.round(i0 + ((px - ml) / pw) * (i1 - i0));
+
+    // 价格（对数）
+    let lo = Infinity, hi = -Infinity;
+    for (let i = i0; i <= i1; i++) { const p = H.price[i]; if (fin(p)) { lo = Math.min(lo, p); hi = Math.max(hi, p); } }
+    const pad = (Math.log(hi) - Math.log(lo)) * 0.06 || 0.1;
+    const llo = Math.log(lo) - pad, lhi = Math.log(hi) + pad;
+    const yP = (p) => P.y + P.h - ((Math.log(p) - llo) / (lhi - llo)) * P.h;
+    const g = sv("g");
+    svg.append(g);
+    for (const v of niceLogTicks(Math.exp(llo), Math.exp(lhi))) {
+      const y = yP(v);
+      g.append(sv("line", { x1: ml, x2: W - mr, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1 }));
+      g.append(sv("text", { x: ml - 6, y: y + 4, "text-anchor": "end", "font-size": 11, fill: "var(--text-secondary)" }, fmtTick(v)));
+    }
+    g.append(sv("text", { x: ml + 4, y: P.y - 10, "font-size": 11, fill: "var(--text-secondary)" }, "价格（USD，对数坐标）"));
+    const step = Math.max(1, Math.floor((i1 - i0) / (pw * 1.5)));
+    let dpath = "";
+    for (let i = i0; i <= i1; i += step) if (fin(H.price[i])) dpath += `${dpath ? "L" : "M"}${x(i).toFixed(1)},${yP(H.price[i]).toFixed(1)}`;
+    if (fin(H.price[i1])) dpath += `L${x(i1).toFixed(1)},${yP(H.price[i1]).toFixed(1)}`;
+    g.append(sv("path", { d: dpath, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+
+    // 状态色带
+    g.append(sv("text", { x: ml - 6, y: ST.y + 10, "text-anchor": "end", "font-size": 11, fill: "var(--text-secondary)" }, "状态"));
+    let runStart = i0;
+    for (let i = i0 + 1; i <= i1 + 1; i++) {
+      if (i <= i1 && S.state[i] === S.state[runStart]) continue;
+      const k = S.state[runStart];
+      if (k) {
+        const xa = x(runStart - 0.5 < i0 ? i0 : runStart - 0.5), xb = x(i - 0.5 > i1 ? i1 : i - 0.5);
+        const wv = xb - xa, gap = wv > 4 ? 1 : 0;
+        g.append(sv("rect", { x: (xa + gap).toFixed(1), y: ST.y, width: Math.max(0.8, wv - 2 * gap).toFixed(1), height: ST.h, rx: 2, fill: stVar(k) }));
+      }
+      runStart = i;
+    }
+
+    // 周期层、趋势层
+    const th = S.idx.thresholds;
+    const panel = (pp, key, title, lines) => {
+      const y = (v) => pp.y + pp.h - ((Math.max(-2.2, Math.min(2.2, v)) + 2.2) / 4.4) * pp.h;
+      for (const v of [-2, -1, 0, 1, 2]) {
+        g.append(sv("line", { x1: ml, x2: W - mr, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }));
+        g.append(sv("text", { x: ml - 6, y: y(v) + 4, "text-anchor": "end", "font-size": 11, fill: "var(--text-secondary)" }, v > 0 ? `+${v}` : `${v}`));
+      }
+      for (const [v, label] of lines) {
+        g.append(sv("line", { x1: ml, x2: W - mr, y1: y(v), y2: y(v), stroke: "var(--axis)", "stroke-width": 1 }));
+        g.append(sv("text", { x: W - mr + 6, y: y(v) + 4, "text-anchor": "start", "font-size": 10, fill: "var(--text-secondary)" }, narrow ? (v > 0 ? `+${v}` : `${v}`) : label));
+      }
+      g.append(sv("text", { x: ml + 4, y: pp.y - 6, "font-size": 11, fill: "var(--text-secondary)" }, title));
+      let p = "", pen = false;
+      const s = H.layers[key];
+      for (let i = i0; i <= i1; i += step) {
+        if (!fin(s[i])) { pen = false; continue; }
+        p += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(s[i]).toFixed(1)}`; pen = true;
+      }
+      g.append(sv("path", { d: p, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      return y;
+    };
+    panel(CC, "C", "周期层 C（估值）", [[th.c_cheap, `低估 ${th.c_cheap}`], [th.c_expensive, `偏贵 ${th.c_expensive}`]]);
+    panel(TT, "T", "趋势层 T", [[th.t_up, `向上 ${th.t_up}`], [th.t_down, `向下 ${th.t_down}`]]);
+
+    // x 轴
+    g.append(sv("line", { x1: ml, x2: W - mr, y1: AX, y2: AX, stroke: "var(--axis)", "stroke-width": 1 }));
+    const spanDays = i1 - i0;
+    const d0 = new Date(S.t0 + i0 * DAY), d1 = new Date(S.t0 + i1 * DAY);
+    const ticks = [];
+    if (spanDays > 730) {
+      const every = spanDays > 3650 ? 2 : 1;
+      for (let y = d0.getUTCFullYear() + 1; y <= d1.getUTCFullYear(); y++) if (y % every === 0) ticks.push([Date.UTC(y, 0, 1), `${y}`]);
+    } else {
+      const every = spanDays > 300 ? 3 : spanDays > 120 ? 1 : 1;
+      for (let t = Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + 1, 1); t <= d1.getTime(); ) {
+        const dt = new Date(t);
+        if (dt.getUTCMonth() % every === 0) ticks.push([t, dt.getUTCMonth() === 0 ? `${dt.getUTCFullYear()}` : `${dt.getUTCMonth() + 1} 月`]);
+        t = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + 1, 1);
+      }
+    }
+    for (const [t, label] of ticks) {
+      const xx = x((t - S.t0) / DAY);
+      g.append(sv("line", { x1: xx, x2: xx, y1: AX, y2: AX + 4, stroke: "var(--axis)" }));
+      g.append(sv("text", { x: xx, y: AX + 16, "text-anchor": "middle", "font-size": 11, fill: "var(--text-secondary)" }, label));
+    }
+
+    // 所选日期
+    if (S.sel >= i0 && S.sel <= i1) {
+      const xs = x(S.sel);
+      g.append(sv("line", { x1: xs, x2: xs, y1: P.y, y2: AX, stroke: "var(--text-primary)", "stroke-width": 1 }));
+      if (fin(H.price[S.sel])) g.append(sv("circle", { cx: xs, cy: yP(H.price[S.sel]), r: 4.5, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2 }));
+    }
+
+    // 悬停层
+    const hover = sv("g", { "pointer-events": "none" });
+    const hl = sv("line", { y1: P.y, y2: AX, stroke: "var(--axis)", "stroke-width": 1, visibility: "hidden" });
+    const hd = sv("circle", { r: 4.5, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, visibility: "hidden" });
+    hover.append(hl, hd);
+    svg.append(hover);
+    const hit = sv("rect", { x: ml, y: P.y, width: pw, height: AX - P.y, fill: "transparent", style: "cursor:crosshair", tabindex: 0, "aria-label": "在图上选择日期" });
+    svg.append(hit);
+    const tip = $("#tooltip");
+    const show = (ev) => {
+      const r = svg.getBoundingClientRect();
+      const px = ((ev.clientX - r.left) / r.width) * W;
+      const i = Math.max(i0, Math.min(i1, inv(px)));
+      const xx = x(i);
+      hl.setAttribute("x1", xx); hl.setAttribute("x2", xx); hl.setAttribute("visibility", "visible");
+      if (fin(H.price[i])) { hd.setAttribute("cx", xx); hd.setAttribute("cy", yP(H.price[i])); hd.setAttribute("visibility", "visible"); }
+      const k = S.state[i];
+      const row = (kEl, label, v) => el("div", { class: "row" }, el("span", { class: "k" }, kEl, label), el("span", { class: "v" }, v));
+      tip.replaceChildren(
+        el("div", { class: "t-date" }, dstr(i)),
+        row(el("span", { class: "key", style: "background:var(--series-1)" }), "价格", fmtP(H.price[i])),
+        row(k ? el("span", { class: "swatch", style: `background:${stVar(k)};width:10px;height:10px` }) : null, "状态", stateName(k)),
+        row(null, "周期层 C", sc(H.layers.C[i])),
+        row(null, "趋势层 T", sc(H.layers.T[i])),
+        row(null, "综合分", sc(H.layers.composite[i])));
+      tip.hidden = false;
+      const tw = tip.offsetWidth, th2 = tip.offsetHeight;
+      let left = ev.clientX + 14, top = ev.clientY + 14;
+      if (left + tw > window.innerWidth - 8) left = ev.clientX - tw - 14;
+      if (top + th2 > window.innerHeight - 8) top = ev.clientY - th2 - 14;
+      tip.style.left = `${left}px`; tip.style.top = `${top}px`;
+      return i;
+    };
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerleave", () => { tip.hidden = true; hl.setAttribute("visibility", "hidden"); hd.setAttribute("visibility", "hidden"); });
+    hit.addEventListener("click", (ev) => { const i = show(ev); tip.hidden = true; select(i); });
+  }
+
+  // ---------- 交互 ----------
+  function select(i) {
+    i = Math.max(S.e0, Math.min(S.n - 1, i));
+    if (i === S.sel && document.getElementById("chart")) return;
+    S.sel = i;
+    render();
+  }
+  function setupControls() {
+    const inp = $("#date");
+    inp.min = dstr(S.e0); inp.max = dstr(S.n - 1);
+    const arch = $("#archived");
+    arch.replaceChildren(el("option", { value: "" }, `存档日报（${S.idx.report_dates.length}）`),
+      ...[...S.idx.report_dates].reverse().map((d) => el("option", { value: d }, d)));
+    $("#updated").textContent = `数据截至 ${S.idx.end}（UTC）· 导出于 ${S.idx.generated_at}`;
+  }
+  function bindOnce() {
+    $("#date").addEventListener("change", (e) => { if (e.target.value) select(didx(e.target.value)); });
+    $("#prev").addEventListener("click", () => select(S.sel - 1));
+    $("#next").addEventListener("click", () => select(S.sel + 1));
+    $("#latest").addEventListener("click", () => select(S.n - 1));
+    $("#archived").addEventListener("change", (e) => { if (e.target.value) select(didx(e.target.value)); });
+    document.addEventListener("keydown", (e) => {
+      if (e.target.closest && e.target.closest("input,select,textarea")) return;
+      if (e.key === "ArrowLeft") { select(S.sel - 1); e.preventDefault(); }
+      if (e.key === "ArrowRight") { select(S.sel + 1); e.preventDefault(); }
+    });
+    window.addEventListener("hashchange", () => {
+      const h = location.hash.slice(1);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(h) && didx(h) !== S.sel) select(didx(h));
+    });
+    let rt;
+    window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(drawChart, 120); });
+    // 回到页面时检查是否有新数据
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const idx = await getJSON("/data/index.json");
+        if (idx.generated_at !== S.idx.generated_at) {
+          const atLatest = S.sel === S.n - 1;
+          await load(); setupControls();
+          S.sel = atLatest ? S.n - 1 : Math.min(S.sel, S.n - 1);
+          render();
+        }
+      } catch (_) { /* 忽略 */ }
+    });
+    // 主题
+    const btn = $("#theme"), modes = ["auto", "light", "dark"], names = { auto: "自动", light: "浅色", dark: "深色" };
+    const apply = (m) => {
+      if (m === "auto") document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", m);
+      btn.textContent = `主题：${names[m]}`;
+    };
+    let mode = localStorage.getItem("btc-theme") || "auto";
+    apply(mode);
+    btn.addEventListener("click", () => {
+      mode = modes[(modes.indexOf(mode) + 1) % 3];
+      localStorage.setItem("btc-theme", mode);
+      apply(mode);
+    });
+  }
+
+  async function main() {
+    try {
+      await load();
+    } catch (e) {
+      $("#app").replaceChildren(el("p", { class: "error" }, `数据加载失败：${e.message}。请先运行 python -m btc_analyze report。`));
+      return;
+    }
+    setupControls();
+    bindOnce();
+    const h = location.hash.slice(1);
+    S.sel = /^\d{4}-\d{2}-\d{2}$/.test(h) ? Math.max(S.e0, Math.min(S.n - 1, didx(h))) : S.n - 1;
+    render();
+  }
+  main();
+})();

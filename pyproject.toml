@@ -1,0 +1,23 @@
+[project]
+name = "btc-analyze"
+version = "0.1.0"
+description = "BTC daily analysis: data collection, indicators and reports"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1",
+    "pandas>=2.2",
+    "requests>=2.32",
+]
+
+[project.scripts]
+btc-analyze = "btc_analyze.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+btc_analyze = ["scoring/weights.json", "web/static/*"]

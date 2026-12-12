@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC 周期日报</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="top">
+    <div class="brand">
+      <h1>BTC 周期日报</h1>
+      <span class="sub" id="updated"></span>
+    </div>
+    <nav class="controls" aria-label="选择日期">
+      <button type="button" id="prev" title="前一天（←）">‹</button>
+      <input type="date" id="date" aria-label="日期">
+      <button type="button" id="next" title="后一天（→）">›</button>
+      <button type="button" id="latest">最新</button>
+      <select id="archived" aria-label="存档日报"></select>
+      <button type="button" id="theme" title="切换主题">主题：自动</button>
+    </nav>
+  </header>
+
+  <main id="app">
+    <p class="loading">加载中…</p>
+  </main>
+
+  <footer class="foot">
+    本页由规则自动生成，用于记录与复盘，不构成投资建议。历史日期的分数按当时可得的数据逐日重算（权重用当前版本），统计只用所选日期之前已经走完的行情。
+  </footer>
+  <div id="tooltip" class="tooltip" role="status" hidden></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
