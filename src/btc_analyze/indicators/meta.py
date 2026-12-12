@@ -94,6 +94,10 @@ META: dict[str, tuple[str, str, str]] = {
     "fear_greed_7d_avg": ("资金情绪", "恐惧贪婪指数（7 日均）", "ratio"),
     "stablecoin_total_usd": ("资金情绪", "稳定币总流通量（USD）", "big"),
     "stablecoin_30d_change_pct": ("资金情绪", "稳定币 30 日变化", "pct"),
+    "etf_flow_btc": ("资金情绪", "现货 ETF 当日净流入（BTC）", "big"),
+    "etf_btc_total": ("资金情绪", "现货 ETF 总持仓（BTC）", "big"),
+    "etf_flow_30d_btc": ("资金情绪", "现货 ETF 30 日净流入（BTC）", "big"),
+    "etf_flow_30d_pct": ("资金情绪", "现货 ETF 30 日净流入 / 持仓", "pct"),
     # 宏观
     "dxy": ("宏观", "广义美元指数", "ratio"),
     "dxy_30d_change_pct": ("宏观", "美元指数 30 日变化", "pct"),

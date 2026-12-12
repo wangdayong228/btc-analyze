@@ -22,7 +22,7 @@ RAW_INDICATOR = {
     "mvrv_overlay": "mvrv", "ma200": "ma_200d", "bull_band": "bull_band_position",
     "funding": "funding_rate_7d_avg", "basis": "basis_quarter_annualized", "oi_change": "oi_7d_change_pct",
     "fear_greed": "fear_greed", "ls_ratio": "global_ls_account_ratio", "stablecoin": "stablecoin_30d_change_pct",
-    "cb_premium": "coinbase_premium_7d_avg", "dxy": "dxy_30d_change_pct", "m2": "m2_yoy_pct",
+    "cb_premium": "coinbase_premium_7d_avg", "dxy": "dxy_30d_change_pct", "m2": "m2_yoy_pct", "etf_flow": "etf_flow_30d_pct",
 }
 LEVEL_NAMES = {"1w": "周线", "1d": "日线", "4h": "4 小时", "1h": "1 小时"}
 
@@ -288,7 +288,7 @@ def _prob_lines(probs: list[dict]) -> list[str]:
                 tilt.append(f"90 天上涨概率比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。")
             elif d <= -prob.EDGE:
                 tilt.append(f"90 天上涨概率比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨只有 {bt['low']:.0%}"
-                            f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 6 段这样的行情。")
+                            f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 7 段这样的行情。")
             else:
                 tilt.append("90 天上涨概率与基准相差不到 10 个百分点：没有明显的方向倾向。")
     return md + [""] + [f"- {t}" for t in tilt] + [
@@ -364,8 +364,81 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
 
     # 1. 周期层
     md.append(f"## 1. 周期层（得分 {_sc(row['C'])}）")
-    md.append("- ETF 净流入：未接入数据源。")
-    bullets["F"] = ["ETF 净流入：未接入数据源。"]
+    i0 = len(md)
+    md.append(f"- 距 {int(g('halving_cycle')) if np.isfinite(g('halving_cycle')) else ''} 年减半 {fmt('days_since_halving', g('days_since_halving'))} 天（第 {fmt('months_since_halving', g('months_since_halving'))} 个月）；"
+              f"距历史高点 {fmt('ath', g('ath'))} 已 {fmt('days_since_ath', g('days_since_ath'))} 天，回撤 {fmt('drawdown_from_ath', g('drawdown_from_ath'))}")
+    ov = store.con.execute("SELECT * FROM halving_overlay").df()
+    hs = halving.summary(ov, "month_last") if not ov.empty else {}
+    if hs:
+        hist = " / ".join(f"{h['cycle']} 轮 {h['value_at_offset']:.2f}" for h in hs["history"] if h["value_at_offset"] is not None)
+        later = " / ".join(f"{h['cycle']} 轮 {h['change_6']:+.2f}" for h in hs["history"] if h.get("change_6") is not None)
+        md.append(f"- MVRV 减半叠加（v2，月末值）：本轮减半后第 {hs['offset']} 月 MVRV = {hs['value']:.2f}；历史同期 {hist}；"
+                  f"历史各轮此后 6 个月 MVRV 变化 {later}")
+    lines = []
+    for k, label in (("wma_200", "200 周均线"), ("realized_price", "已实现价格"), ("sth_realized_price", "STH 成本"),
+                     ("lth_realized_price", "LTH 成本"), ("cvdd", "CVDD"), ("balanced_price", "Balanced 价格")):
+        v = g(k)
+        if np.isfinite(v):
+            lines.append(f"{label} {_p(v)}（{(close / v - 1) * 100:+.1f}%）")
+    md.append("- 价格 vs 成本线：" + "；".join(lines))
+    cd = r.indicators["chip_density_5pct"].dropna() if "chip_density_5pct" in r.indicators else pd.Series(dtype=float)
+    if len(cd):
+        sma = cd.tail(7).mean()
+        note = "（数据不足 7 天，暂按已有天数平均）" if len(cd) < 7 else ""
+        md.append(f"- 筹码集中度 ±5%：{cd.iloc[-1]:.2f}%，7 日均 {sma:.2f}%{note}")
+    bullets = {"C": [x[2:] for x in md[i0:] if x.startswith("- ")]}
+    md.append("")
+    md += _component_table("C", r, stale)
+    md.append("")
+
+    # 2. 趋势层
+    lv = r.structure["levels"]
+    md.append(f"## 2. 趋势层（得分 {_sc(row['T'])}）")
+    i0 = len(md)
+    md.append(f"- 均线：200 日均线 {_p(g('ma_200d'))}，牛市支撑带 20 周 SMA {_p(g('sma_20w'))} / 21 周 EMA {_p(g('ema_21w'))}，200 周均线 {_p(g('wma_200'))}")
+    bullets["T"] = [x[2:] for x in md[i0:] if x.startswith("- ")]
+    md.append("")
+    md += _component_table("T", r, stale)
+    md.append("")
+
+    # 3. 结构层
+    md.append(f"## 3. 结构层（得分 {_sc(row['S'])}）")
+    i0 = len(md)
+    for level in ("1w", "1d", "4h"):
+        st = lv.get(level)
+        if not st or "last_zs" not in st:
+            continue
+        z = st["last_zs"]
+        sig = st.get("recent_signals", [])
+        last_sig = f"；最近买卖点 {sig[-1]['kind']} {_p(sig[-1]['price'])}（{str(sig[-1]['time'])[:10]}）" if sig else ""
+        md.append(f"- 缠论（{LEVEL_NAMES[level]}）：中枢 [{_p(z['zd'])}, {_p(z['zg'])}]，现价在{st['position']}，{st['trend']}{last_sig}")
+    for level in ("1w", "1d", "4h"):
+        counts = r.structure.get("waves", {}).get(level, [])
+        if not counts:
+            continue
+        for i, c in enumerate(counts):
+            pts = " ".join(f"{p['label']}:{_p(p['price'])}" for p in c["points"])
+            inval = f"，失效价 {_p(c['invalidation'])}" if c.get("invalidation") else ""
+            md.append(f"- 波浪（{LEVEL_NAMES[level]}{'主计数' if i == 0 else '备选'}）：{c['position']}（{pts}{inval}）")
+    bullets["S"] = [x[2:] for x in md[i0:] if x.startswith("- ")]
+    md.append("")
+    md += _component_table("S", r, stale)
+    md.append("")
+
+    # 4. 资金情绪层
+    md.append(f"## 4. 资金情绪层（得分 {_sc(row['F'])}）")
+    i0 = len(md)
+    # 指标表里的值在数据源滞后时会被向前填充，最近一个交易日的流向直接读原始数据
+    last = store.con.execute("SELECT ts, value FROM series WHERE source='bgeometrics' AND metric='etf-flow-btc' "
+                             "AND ts <= ? ORDER BY ts DESC LIMIT 1", [d]).fetchone()
+    if last:
+        f30, p30, tot = g("etf_flow_30d_btc"), g("etf_flow_30d_pct"), g("etf_btc_total")
+        head = f"- 美国现货 ETF（数据截至 {pd.Timestamp(last[0]):%m-%d}）：当日净流入 {last[1]:+,.0f} BTC"
+        md.append(head + (f"；30 日累计 {f30:+,.0f} BTC（占持仓 {p30:+.1f}%）；总持仓 {tot:,.0f} BTC。"
+                          "回测：2024 年以来该子项与未来 90 天涨跌负相关、不显著，暂不计分" if np.isfinite(f30) else ""))
+    else:
+        md.append("- 美国现货 ETF：暂无数据。")
+    bullets["F"] = [x[2:] for x in md[i0:] if x.startswith("- ")]
     md.append("")
     md += _component_table("F", r, stale)
     md.append("")

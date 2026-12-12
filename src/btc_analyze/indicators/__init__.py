@@ -78,6 +78,9 @@ def compute_all(store: Store) -> Result:
         "binance_close": binance_1d["close"] if not binance_1d.empty else pd.Series(dtype="float64"),
         "fear_greed": ld.daily("alternative_me", "fear_greed"),
         "stablecoin_total_usd": ld.daily("defillama", "stablecoin_total_usd"),
+        # 美国现货 ETF：按美股交易日，D 日的流向在 D 日美股收盘（UTC 21:00 前后）后公布，早于 D 日 UTC 收盘
+        "etf_flow_btc": ld.daily("bgeometrics", "etf-flow-btc"),
+        "etf_btc_total": ld.daily("bgeometrics", "etf-btc-total"),
         "mcap": base["mcap"],
     }
     for sid in ("DTWEXBGS", "DGS10", "DFII10", "NASDAQ100", "WALCL", "M2SL", "DFF"):

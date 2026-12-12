@@ -65,6 +65,9 @@ BGEOMETRICS_ENDPOINTS = {
     "lth-sopr": 68,
     "reserve-risk": 44,
     "long-term-hodler-supply-btc": 44,
+    # 美国现货 ETF：每日净流入（BTC）与总持仓（BTC），2024-01 起
+    "etf-flow-btc": 20,
+    "etf-btc-total": 20,
 }
 BGEOMETRICS_URPD_REFRESH_HOURS = 20
 BGEOMETRICS_HISTORY_DAYS = 4 * 365 - 2

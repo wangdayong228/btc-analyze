@@ -38,6 +38,16 @@ def compute(index: pd.DatetimeIndex, d: dict[str, pd.Series]) -> pd.DataFrame:
     stable = get("stablecoin_total_usd")
     out["stablecoin_total_usd"] = stable
     out["stablecoin_30d_change_pct"] = stable.pct_change(30, fill_method=None) * 100
+    # 现货 ETF：非交易日没有流向（记 0），最后一个数据日之后保持缺值，交给统一的滞后填充处理
+    flow, total = get("etf_flow_btc"), get("etf_btc_total")
+    known = flow.dropna()
+    if not known.empty:
+        span = (flow.index >= known.index[0]) & (flow.index <= known.index[-1])
+        flow = flow.where(~span, flow.fillna(0))
+    out["etf_flow_btc"] = flow
+    out["etf_btc_total"] = total
+    out["etf_flow_30d_btc"] = flow.rolling(30, min_periods=30).sum()
+    out["etf_flow_30d_pct"] = out["etf_flow_30d_btc"] / total.ffill(limit=5) * 100
 
     # ---- 宏观（非交易日向前填充） ----
     def macro(name: str) -> pd.Series:

@@ -90,6 +90,8 @@ COMPONENTS: list[Component] = [
     Component("ls_ratio", "F", "全市场多空人数比", 0.5, "global_ls_account_ratio", ">2.5 -1（散户过度看多），<1 +1，否则 0（逆向）"),
     Component("stablecoin", "F", "稳定币 30 日变化", 0.5, "stablecoin_30d_change_pct", ">+3% +1（场外资金流入），<-2% -1"),
     Component("cb_premium", "F", "Coinbase 溢价（7 日均）", 0.5, "coinbase_premium_7d_avg", ">+0.1% +1（美国买盘），<-0.1% -1"),
+    Component("etf_flow", "F", "现货 ETF 30 日净流入 / 持仓", 1.0, "etf_flow_30d_pct",
+              "≥+5% +2，+1.5～5% +1，-1.5～+1.5% 0，-5～-1.5% -1，≤-5% -2（顺势：资金流入偏多）"),
     Component("dxy", "F", "美元指数 30 日变化", 0.5, "dxy_30d_change_pct", "<-2% +1，>+2% -1"),
     Component("m2", "F", "美国 M2 同比", 0.5, "m2_yoy_pct", ">5% +1，<0 -1"),
 ]
@@ -173,6 +175,8 @@ def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     raw["ls_ratio"] = g("global_ls_account_ratio")
     sc["stablecoin"] = _bins(g("stablecoin_30d_change_pct"), [-2, 3], [-1, 0, 1])
     raw["stablecoin"] = g("stablecoin_30d_change_pct")
+    sc["etf_flow"] = _bins(g("etf_flow_30d_pct"), [-5, -1.5, 1.5, 5], [-2, -1, 0, 1, 2])
+    raw["etf_flow"] = g("etf_flow_30d_pct")
     sc["cb_premium"] = _bins(g("coinbase_premium_7d_avg"), [-0.1, 0.1], [-1, 0, 1])
     raw["cb_premium"] = g("coinbase_premium_7d_avg")
     sc["dxy"] = _bins(g("dxy_30d_change_pct"), [-2, 2], [1, 0, -1])

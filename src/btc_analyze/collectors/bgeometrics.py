@@ -107,7 +107,7 @@ def _to_series(endpoint: str, rows: list[dict]) -> pd.DataFrame:
 
 class BGeometrics(Collector):
     name = "bgeometrics"
-    description = "bitcoin-data.com：已实现价格(全网/STH/LTH)、盈利供应占比、CVDD、Transferred Price、SOPR、Reserve Risk、LTH 供应、URPD"
+    description = "bitcoin-data.com：已实现价格(全网/STH/LTH)、盈利供应占比、CVDD、Transferred Price、SOPR、Reserve Risk、LTH 供应、URPD、现货 ETF 流向与持仓"
 
     def run(self, store: Store) -> int:
         quota = _Quota()

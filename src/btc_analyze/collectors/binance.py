@@ -1,10 +1,20 @@
-"""Binance spot klines and USDⓈ-M futures data (funding, OI, long/short ratios, basis)."""
+"""Binance spot klines and USDⓈ-M futures data (funding, OI, long/short ratios, basis).
+
+持仓量、多空比、季度基差的统计接口只保留最近 30 天，更早的历史另外回补（每次运行只补缺的日子）：
+- 持仓量、多空比：data.binance.vision 的每日 metrics 文件（2020-09 起，5 分钟快照），取每天 00:00 的快照，
+  与接口的日数据口径一致（持仓量逐位相同，多空比相差 < 0.1%）；
+- 季度基差：季度合约连续 K 线与指数价格 K 线的日收盘算出（2021-02 起），与接口的值相差约 0.0002（年化约 0.2 个百分点）；
+  距交割不足 7 天的日子年化会被放大，跳过。
+"""
 
 from __future__ import annotations
 
+import io
 import logging
 import time
-from datetime import timedelta
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import requests
@@ -19,6 +29,7 @@ from btc_analyze.collectors.base import (
     resume_from,
     series_frame,
     to_ms,
+    today_utc,
 )
 from btc_analyze.storage import Store
 
@@ -107,6 +118,32 @@ RECENT_30D_ENDPOINTS = {
 }
 RECENT_PERIODS = ["1h", "1d"]
 
+VISION_BASE = "https://data.binance.vision/data/futures/um/daily/metrics"
+VISION_START = date(2020, 9, 1)
+VISION_STATE = "vision_metrics_checked_through"
+VISION_FIELDS = {
+    "sum_open_interest": "oi_btc",
+    "sum_open_interest_value": "oi_usd",
+    "count_toptrader_long_short_ratio": "top_ls_account_ratio",
+    "sum_toptrader_long_short_ratio": "top_ls_position_ratio",
+    "count_long_short_ratio": "global_ls_account_ratio",
+}
+BASIS_START = date(2021, 2, 1)
+
+
+def _quarter_expiry(t: pd.Timestamp) -> pd.Timestamp:
+    """t 之后最近一次季度合约交割：3 / 6 / 9 / 12 月最后一个周五 08:00 UTC。"""
+    y, m = t.year, t.month
+    while True:
+        qm = ((m - 1) // 3 + 1) * 3
+        last = pd.Timestamp(year=y, month=qm, day=1) + pd.offsets.MonthEnd(0)
+        exp = last - pd.Timedelta(days=(last.weekday() - 4) % 7) + pd.Timedelta(hours=8)
+        if exp > t:
+            return exp
+        m = qm + 1
+        if m > 12:
+            y, m = y + 1, 1
+
 
 class BinanceFutures(Collector):
     name = "binance_futures"
@@ -117,7 +154,90 @@ class BinanceFutures(Collector):
         total = self._funding(store, sym)
         total += self._premium(store, sym)
         total += self._recent(store, sym)
+        total += self._vision_metrics(store, sym)
+        total += self._basis_history(store, sym)
         return total
+
+    def _vision_metrics(self, store: Store, sym: str) -> int:
+        """持仓量、多空比的历史：data.binance.vision 每日 metrics 文件里当天 00:00 的快照（时间戳 = 当天 00:00，同接口）。"""
+        src = "binance_um"
+        have = {d.date() for (d,) in store._all(
+            "SELECT ts FROM series WHERE source=? AND metric='oi_btc' AND interval='1d'", [src])}
+        checked = store.last_success(src, VISION_STATE)
+        last_day = today_utc() - timedelta(days=1)
+        days = [d for d in (VISION_START + timedelta(days=i) for i in range((last_day - VISION_START).days + 1))
+                if d not in have and (checked is None or d > checked.date())]
+        if not days:
+            return 0
+
+        def fetch(d: date):
+            url = f"{VISION_BASE}/{sym}/{sym}-metrics-{d:%Y-%m-%d}.zip"
+            for attempt in range(3):
+                try:
+                    r = http.session().get(url, timeout=config.HTTP_TIMEOUT)
+                    if r.status_code == 404:
+                        return d, None
+                    r.raise_for_status()
+                    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                        df = pd.read_csv(z.open(z.namelist()[0]))
+                    t = pd.to_datetime(df["create_time"])
+                    row = df[(t >= pd.Timestamp(d)) & (t <= pd.Timestamp(d) + pd.Timedelta(minutes=30))]
+                    if row.empty:
+                        return d, None
+                    return d, row.loc[t[row.index].idxmin()]
+                except (requests.RequestException, zipfile.BadZipFile, KeyError, ValueError) as exc:
+                    if attempt == 2:
+                        log.warning("binance vision metrics %s: %s", d, exc)
+                        return d, False
+                    time.sleep(1 + attempt)
+
+        log.info("binance vision metrics: backfilling %d days", len(days))
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            got = list(ex.map(fetch, days))
+        rows = [(d, r) for d, r in got if r is not None and r is not False]
+        n = 0
+        if rows:
+            ts = [pd.Timestamp(d) for d, _ in rows]
+            # 个别文件的持仓量是 0（数据缺失），按缺值处理
+            val = lambda r, f: r.get(f) if pd.notna(r.get(f)) and float(r.get(f)) > 0 else None  # noqa: E731
+            frames = [series_frame(src, metric, "1d", ts, [val(r, field) for _, r in rows]) for field, metric in VISION_FIELDS.items()]
+            n = store.upsert_series(pd.concat(frames))
+        # 下载失败的日子下次重试；最近几天的文件可能还没发布，不标记为已检查
+        failed = [d for d, r in got if r is False]
+        through = min([*failed, last_day - timedelta(days=3)]) - timedelta(days=1)
+        if checked is None or through > checked.date():
+            store.set_state(src, VISION_STATE, datetime(through.year, through.month, through.day))
+        log.info("binance vision metrics: %d rows (%d days, %d missing files, %d failed)",
+                 n, len(rows), sum(r is None for _, r in got), len(failed))
+        return n
+
+    def _basis_history(self, store: Store, sym: str) -> int:
+        """季度基差的历史：季度合约连续 K 线与指数价格 K 线的日收盘。只写接口数据没有覆盖的日子。"""
+        src = "binance_um"
+        have = {d for (d,) in store._all(
+            "SELECT ts FROM series WHERE source=? AND metric='quarter_basis_rate' AND interval='1d'", [src])}
+        start = to_ms(BASIS_START)
+        q = fetch_klines(_fapi_get, "/fapi/v1/continuousKlines", {"pair": sym, "contractType": "CURRENT_QUARTER"}, start, "1d", 1500)
+        ix = fetch_klines(_fapi_get, "/fapi/v1/indexPriceKlines", {"pair": sym}, start, "1d", 1500)
+        if not q or not ix:
+            return 0
+        qc = pd.Series({int(r[0]): float(r[4]) for r in q})
+        ic = pd.Series({int(r[0]): float(r[4]) for r in ix})
+        df = pd.DataFrame({"q": qc, "i": ic}).dropna()
+        df.index = pd.to_datetime(df.index, unit="ms") + pd.Timedelta(days=1)  # 收盘快照 = 次日 00:00，同接口
+        df = df[~df.index.isin(have)]
+        df["rate"] = df["q"] / df["i"] - 1
+        df["days_left"] = [(_quarter_expiry(t) - t).total_seconds() / 86400 for t in df.index]
+        df = df[df["days_left"] >= 7]
+        if df.empty:
+            return 0
+        df["ann"] = df["rate"] * 365 / df["days_left"]
+        n = store.upsert_series(pd.concat([
+            series_frame(src, "quarter_basis_rate", "1d", df.index, df["rate"]),
+            series_frame(src, "quarter_annualized_basis_rate", "1d", df.index, df["ann"]),
+        ]))
+        log.info("binance basis history: %d rows", n)
+        return n
 
     def _funding(self, store: Store, sym: str) -> int:
         src = "binance_um"

@@ -114,7 +114,7 @@
     const bt = S.idx.prob.backtest[String(pr.h)], e = S.idx.prob.edge, dlt = pr.p - pr.base;
     if (!bt) return null;
     if (dlt >= e) return `${pr.h} 天上涨概率比基准高 ${(dlt * 100).toFixed(0)} 个百分点：回测中这类日子之后实际上涨 ${pct(bt.high, false)}（同期全部日子 ${pct(bt.base, false)}）。`;
-    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 6 段这样的行情。`;
+    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 7 段这样的行情。`;
     return `${pr.h} 天上涨概率与基准相差不到 ${(e * 100).toFixed(0)} 个百分点：没有明显的方向倾向。`;
   }
 
