@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze.scoring import WEIGHTS_FILE, conclusion, layer_scores, load_indicators, load_weights
-from btc_analyze.scoring import prob, regime
+from btc_analyze.scoring import prob, regime, shortmove
 from btc_analyze.scoring.components import BY_KEY, COMPONENTS, LAYER_WEIGHTS, LAYERS, _bins, pct_score
 from btc_analyze.storage import Store, utcnow
 
@@ -414,6 +414,45 @@ def probability_section(lay: pd.DataFrame, price: pd.Series) -> list[str]:
     return md + ["", "逻辑回归的校准（概率分档后，预测均值 vs 实际上涨比例）：", "", "| 期限 | 分档 | 全部 |", "|---|---|---|"] + calib
 
 
+# ---------------- 13. 短期大波动与挤仓信号 ----------------
+SHORT_TEST = pd.Timestamp("2022-04-01")
+SHORT_MODELS = {
+    "只用 DVOL": ["ldvol"],
+    "DVOL + 资金费率": ["ldvol", "fund", "fund_abs"],
+    "DVOL + 持仓量（7 日变化、持仓 / 市值分位）": ["ldvol", "oi7", "oi_mcap_pct"],
+    "DVOL + 全市场多空人数比": ["ldvol", "ls"],
+    "DVOL + 隐含 − 实现波动、近期波动变化": ["ldvol", "vrp", "rv7_30"],
+    "DVOL + 以上全部 + 近 7 / 30 天涨跌": ["ldvol", "fund", "fund_abs", "oi7", "oi_mcap_pct", "ls", "vrp", "rv7_30", "ret7", "ret30"],
+}
+
+
+def short_move_section(store: Store, ind: pd.DataFrame) -> list[str]:
+    k = shortmove.load_ohlc(store)
+    f = shortmove.features(ind, k["close"])
+    md = ["| 期限 | 事件 | 方法 | Brier | 技能分（对基准） | 对只用 DVOL：Brier 之差 90% 区间 | 2022-04～2023 | 2024 至今 |",
+          "|---|---|---|---|---|---|---|---|"]
+    names = shortmove.EVENT_NAMES
+    for h in (7, 14):
+        T = shortmove.targets(k["close"], k["high"], k["low"], h)
+        for ev in ("big", "drop", "rise"):
+            res = {n: shortmove.walk(f, cols, T[ev], h, SHORT_TEST) for n, cols in SHORT_MODELS.items()}
+            common = None
+            for v in res.values():
+                common = v.index if common is None else common.intersection(v.index)
+            ref = res["只用 DVOL"].loc[common]
+            y = ref["y"]
+            b0, bd = (ref["base"] - y) ** 2, (ref["p"] - y) ** 2
+            seg = common < pd.Timestamp("2024-01-01")
+            md.append(f"| {h} 天 | {names[ev]} | 历史基准率（{y.mean():.0%}） | {b0.mean():.4f} | — | — | — | — |")
+            for n, v in res.items():
+                bs = (v.loc[common, "p"] - y) ** 2
+                ss = lambda m: 1 - bs[m].mean() / b0[m].mean()  # noqa: E731
+                ci = "—" if n == "只用 DVOL" else "[{:+.4f}, {:+.4f}]".format(*_block_mean_ci((bs - bd).to_numpy(), 30))
+                md.append(f"| {h} 天 | {names[ev]} | {n} | {bs.mean():.4f} | {_f(ss(np.ones(len(bs), bool)), True)} | {ci} | "
+                          f"{_f(ss(seg), True)} | {_f(ss(~seg), True)} |")
+    return md
+
+
 def _f(v, pct=False, signed=True) -> str:
     if v is None or (isinstance(v, float) and not np.isfinite(v)):
         return "—"
@@ -566,4 +605,19 @@ def run(store: Store) -> BacktestResult:
            "并且能识别出偏空的日子：概率比基准低 10pp 以上时实际上涨明显少于基准，结论标签做不到这一点；"
            "30 天只比基准略好、区间含 0，偏空的日子也没有区分度，只作参考；180 天中间档（50%～80%）校准差，日报不展示。"
            "注意：逻辑回归是看过结果后从几个方案里选的，偏空的日子也只有约 7 段行情。", ""]
+
+    md += ["## 13. 短期大波动与挤仓信号：逐日样本外", "",
+           f"检验资金面的\"拥挤\"信号能否预测短期剧烈波动及其方向。事件：未来 7 / 14 天内最高价涨超或最低价跌超 {shortmove.MOVE:.0%}"
+           f"（Binance 日线高低点）。{SHORT_TEST:%Y-%m} 起逐日样本外（{shortmove.START:%Y-%m} DVOL 起有数据），每 7 天用已揭晓的样本重拟合岭回归逻辑模型。"
+           "关键比较是\"加了资金面信号\"与\"只用 DVOL\"：DVOL 是期权市场对未来 30 天波动的报价，资金面信号只有在它之外还有信息才有用。"
+           "区间是 Brier 之差（该方法 − 只用 DVOL）的 90% 块自助区间（块长 30 天），整个区间 < 0 才算明显更好。", ""]
+    md += short_move_section(store, ind)
+    md += ["", "结论：",
+           "- DVOL 对\"会不会大波动\"有一定预测力（7 / 14 天涨或跌超 10%：技能分约 +8%，两段都为正），对\"往哪边\"很弱。",
+           "- 持仓量、隐含与实现波动之差没有增量；资金费率只让\"大波动\"好约 1 个百分点，对方向没有帮助（加上后预测急涨反而变差）。",
+           "- 唯一有方向的是全市场多空人数比：多空比高（散户偏多）时急跌更常见。7 天急跌技能分 +4.5% → +7.6%，区间刚好不含 0，"
+           "增量主要来自 2024 年以后；14 天方向相同，区间含 0。",
+           "- 这里一共比较了 36 组，按 90% 区间偶然\"显著\"的也会有三四组，增量又只集中在后一段，证据不足以直接上日报。"
+           "更稳妥的做法是先作为候选只记录、不展示，用前向验证决定。",
+           "- 全部信号一起放进去时，预测急涨明显变差：样本只有约 4 年，变量一多就过拟合。", ""]
     return BacktestResult(markdown="\n".join(md))
