@@ -30,7 +30,7 @@ EDGE = 0.10   # 概率偏离基准率 10 个百分点以上才算"有倾向"
 # bss = Brier 技能分；low / high = 概率低于 / 高于基准 EDGE 以上的日子，之后实际上涨的比例；base = 同期实际上涨比例
 BACKTEST = {
     30: {"bss": 0.026, "significant": False, "low": 0.53, "high": 0.64, "base": 0.56},
-    90: {"bss": 0.109, "significant": True, "low": 0.34, "high": 0.79, "base": 0.58},
+    90: {"bss": 0.110, "significant": True, "low": 0.34, "high": 0.79, "base": 0.58},
 }
 
 

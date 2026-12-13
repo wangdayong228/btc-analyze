@@ -89,6 +89,14 @@ FRED_SERIES = {
     "WALCL": "1w",       # 美联储总资产
     "M2SL": "1mo",       # 美国 M2
 }
+# FRED 按"观测日期"记值，公布要晚一些。计算指标时把每个值挪到"可以用的日期"（观测日期 + 天数），
+# 回测和实盘看到的就是同样的信息。取偏保守的值：
+# - 日度序列：当天的值次日才在 FRED 上更新；
+# - DTWEXBGS：美联储 H.10 每周一发布上一周的数据，周一的值最晚 7 天后可得，遇节假日顺延 1 天；
+# - WALCL：周三的值周四发布；
+# - M2SL：H.6 约在次月第 4 个星期二发布，月初观测日之后 54～59 天，取 60。
+FRED_RELEASE_LAG_DAYS = {"DGS10": 1, "DFII10": 1, "DTWEXBGS": 8, "DFF": 1, "NASDAQ100": 1, "SP500": 1,
+                         "WALCL": 1, "M2SL": 60}
 
 DEFILLAMA_STABLECOINS = {
     "stablecoin_total_usd": None,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+from btc_analyze import config
+
 
 def compute(index: pd.DatetimeIndex, d: dict[str, pd.Series]) -> pd.DataFrame:
     """d: daily input series keyed by name (missing keys are fine)."""
@@ -49,11 +51,13 @@ def compute(index: pd.DatetimeIndex, d: dict[str, pd.Series]) -> pd.DataFrame:
     out["etf_flow_30d_btc"] = flow.rolling(30, min_periods=30).sum()
     out["etf_flow_30d_pct"] = out["etf_flow_30d_btc"] / total.ffill(limit=5) * 100
 
-    # ---- 宏观（非交易日向前填充） ----
+    # ---- 宏观（挪到公布后才可用的日期，非交易日向前填充） ----
     def macro(name: str) -> pd.Series:
         s = d.get(name)
         if s is None or s.empty:
             return pd.Series(float("nan"), index=index)
+        s = s.copy()
+        s.index = s.index + pd.Timedelta(days=config.FRED_RELEASE_LAG_DAYS.get(name, 1))
         return s.reindex(s.index.union(index)).ffill().reindex(index)
 
     dxy, us10y, real10y = macro("DTWEXBGS"), macro("DGS10"), macro("DFII10")
