@@ -299,20 +299,29 @@ def evaluate_shortpos(store: Store, close: pd.Series, as_of: pd.Timestamp) -> di
     return out
 
 
-def shortpos_lookback(store: Store, close: pd.Series, as_of: pd.Timestamp) -> list[dict]:
-    """7 / 14 天前存档的短线位置，以及之后到 as_of 的实际涨跌（按时与否都列出，供日报回看）。"""
+def shortpos_lookback(store: Store, ohlc: pd.DataFrame, ind: pd.DataFrame, as_of: pd.Timestamp) -> list[dict]:
+    """7 / 14 天前的短线位置，以及之后到 as_of 的实际涨跌，供日报回看。
+
+    有存档用存档（source = "on_time" / "late"）；没有存档的日子用截至当天的数据回算（source = "recomputed"），
+    回算只用当天已有的数据、与当天实时算的值一致，但不计入前向成绩。"""
     out = []
-    c = close.loc[:as_of]
+    c = ohlc["close"].loc[:as_of]
     if as_of not in c.index:
         return out
     for h in shortpos.SHADOW_H:
         d0 = as_of - pd.Timedelta(days=h)
-        row = store.con.execute("SELECT * FROM short_position WHERE data_date=?", [d0.date()]).df()
-        if row.empty or d0 not in c.index:
+        if d0 not in c.index:
             continue
-        r = row.iloc[0]
-        vals = {s: (None if pd.isna(r[s]) else float(r[s])) for s in shortpos.SIGNALS}
-        out.append({"h": h, "date": d0, "vals": vals, "ret": float(c[as_of] / c[d0] - 1), "on_time": bool(r["on_time"])})
+        row = store.con.execute("SELECT * FROM short_position WHERE data_date=?", [d0.date()]).df()
+        if row.empty:
+            vals, src = shortpos.values(ohlc, ind, d0), "recomputed"
+            if not vals:
+                continue
+        else:
+            r = row.iloc[0]
+            vals = {s: (None if pd.isna(r[s]) else float(r[s])) for s in shortpos.SIGNALS}
+            src = "on_time" if bool(r["on_time"]) else "late"
+        out.append({"h": h, "date": d0, "vals": vals, "ret": float(c[as_of] / c[d0] - 1), "source": src})
     return out
 
 
