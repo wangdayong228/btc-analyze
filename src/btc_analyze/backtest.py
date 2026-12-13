@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze.scoring import WEIGHTS_FILE, conclusion, layer_scores, load_indicators, load_weights
-from btc_analyze.scoring import prob, regime, shortmove
+from btc_analyze.scoring import prob, regime, shortmove, shortpos
 from btc_analyze.scoring.components import BY_KEY, COMPONENTS, LAYER_WEIGHTS, LAYERS, _bins, pct_score
 from btc_analyze.storage import Store, utcnow
 
@@ -622,4 +622,17 @@ def run(store: Store) -> BacktestResult:
            "- 这里一共比较了 36 组，按 90% 区间偶然\"显著\"的也会有三四组，增量又只集中在后一段，证据不足以直接上日报。"
            "更稳妥的做法是先作为候选只记录、不展示，用前向验证决定。",
            "- 全部信号一起放进去时，预测急涨明显变差：样本只有约 4 年，变量一多就过拟合。", ""]
+
+    md += ["## 14. 短线位置：短线动能与多空拥挤", "",
+           "来自 `scripts/short_term_feasibility.py` 的可行性回测（`data/backtest/short-term-feasibility-*.md`）。"
+           "短线动能 = 日线 RSI 14、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值；"
+           "多空拥挤 = 全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值；各按 1/3、2/3 分三档。"
+           f"收益为 Binance 日线收盘的未来 h 天，IC 区间为块长 {shortpos.BLOCK} 天的块自助法。", ""]
+    md += shortpos.backtest_section(shortmove.load_ohlc(store), ind)
+    md += ["", "结论（2026-12-13）：",
+           "- 短线动能是动量信号：强档之后 7 / 14 天上涨约 58%～60%，弱档与中档接近基准。2022-10 以来 IC 减半且区间含 0。",
+           "- 多空拥挤是逆向信号：拥挤档之后上涨只有 42%～47%，不拥挤档 58%～61%，2022-10 以来依然成立。",
+           "- 用逻辑回归把信号换算成上涨概率，逐日样本外 Brier 技能分约为 0（概率只在基准率 ±2 个百分点内摆动），"
+           "所以不给概率，只记档位，前向验证看 IC 与各档上涨比例。",
+           "- 信号是看过数据后选的，日报先试用展示档位（标明未经前向验证），同时存进 `short_position` 表做前向验证，按日报第 9 节里事先定好的规则决定转正或撤下。", ""]
     return BacktestResult(markdown="\n".join(md))

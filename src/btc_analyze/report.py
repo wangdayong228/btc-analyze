@@ -13,6 +13,7 @@ from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
 from btc_analyze.scoring import (
     CONF_REASONS, CONF_SIDE, ScoreResult, conclusion, confidence_series, load_weights, prob, regime, shortmove,
+    shortpos,
 )
 from btc_analyze.scoring.components import COMPONENTS, LAYERS, tone, zone_text
 from btc_analyze.storage import Store, utcnow
@@ -427,6 +428,55 @@ def _short_term(r: ScoreResult, probs: list[dict]) -> list[str]:
     return md
 
 
+def _shortpos_cell(sig: str, v: float | None) -> str:
+    t = shortpos.tone(sig, v)
+    return "—" if t is None else f"{DOTS[t]} {shortpos.label(sig, v)}"
+
+
+def _shortpos_view(vals: dict | None, back: list[dict]) -> dict | None:
+    """网页「短线位置」卡片的数据。"""
+    if vals is None:
+        return None
+    sig = lambda s, v: {"key": s, "name": shortpos.SIGNALS[s], "value": v,  # noqa: E731
+                        "label": shortpos.label(s, v), "tone": shortpos.tone(s, v)}
+    signals = []
+    for s in shortpos.SIGNALS:
+        x = sig(s, vals.get(s))
+        if x["tone"] is not None:
+            t = int(shortpos.tier(x["value"]))
+            x["backtest"] = [{"h": h, "up": shortpos.BACKTEST[(s, h)]["up"][t], "base": shortpos.BACKTEST[(s, h)]["base"]}
+                             for h in shortpos.SHADOW_H]
+        signals.append(x)
+    return {"signals": signals,
+            "lookback": [{"h": b["h"], "date": f"{b['date']:%Y-%m-%d}", "ret": b["ret"], "on_time": b["on_time"],
+                          "signals": [sig(s, b["vals"].get(s)) for s in shortpos.SIGNALS]} for b in back]}
+
+
+def _shortpos_lines(vals: dict, back: list[dict]) -> list[str]:
+    """短线位置（试用）：当天档位与 7 / 14 天前的回看。"""
+    md = ["### 短线位置（试用，未经前向验证）", "",
+          "| 信号 | 当前分位 | 档位 | 回测：该档之后 7 天上涨 | 回测：该档之后 14 天上涨 |", "|---|---|---|---|---|"]
+    for sig, name in shortpos.SIGNALS.items():
+        v = vals.get(sig)
+        if v is None:
+            md.append(f"| {name} | — | — | — | — |")
+            continue
+        t = int(shortpos.tier(v))
+        cells = [f"{bt['up'][t]:.0%}（全部 {bt['base']:.0%}）" for bt in (shortpos.BACKTEST[(sig, h)] for h in shortpos.SHADOW_H)]
+        md.append(f"| {name} | {v:.0%} | {_shortpos_cell(sig, v)} | {' | '.join(cells)} |")
+    md.append("")
+    for b in back:
+        mark = "" if b["on_time"] else "（补记，不计入成绩）"
+        sigs = "、".join(f"{shortpos.SIGNALS[s]} {_shortpos_cell(s, b['vals'].get(s))}" for s in shortpos.SIGNALS)
+        md.append(f"- {b['h']} 天前（{b['date']:%m-%d}）：{sigs} → 之后 {b['h']} 天 **{b['ret']:+.1%}**{mark}")
+    md += ["- 短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，"
+           "不是超买）；2022-10 以来效果减半、区间含 0。多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，"
+           "越拥挤之后越容易跌，近期依然成立。",
+           "- 只是短线时机参考，不进综合分。两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币；"
+           "累计前向成绩见第 9 节，满一年后按事先定好的规则决定转正或撤下（回测第 14 节）。", ""]
+    return md
+
+
 def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float, probs: list[dict]) -> dict:
     """网页用的结构化内容（存进 daily_reports.detail.view）：只放无法从历史分数重算的部分。"""
     d = r.date
@@ -482,11 +532,22 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     except Exception:  # noqa: BLE001
         log.exception("影子预测失败")
         shadow = None
+    try:  # 短线位置（试用）出错不影响日报
+        ohlc = shortmove.load_ohlc(store)
+        spos_vals = shortpos.values(ohlc, r.indicators, d)
+        forward.record_shortpos(store, d, spos_vals)
+        spos_back = forward.shortpos_lookback(store, ohlc["close"], d)
+        spos = forward.evaluate_shortpos(store, ohlc["close"], d)
+    except Exception:  # noqa: BLE001
+        log.exception("短线位置记录失败")
+        spos_vals, spos_back, spos = None, [], None
     md += _headline(r, close, states, st, vol, dr, probs)
     md.append("")
     md += _cycle_section(r, states, st)
     md += _risk_section(r, close, vol, dr)
     md += _short_term(r, probs)
+    if spos_vals is not None:
+        md += _shortpos_lines(spos_vals, spos_back)
     md += [forward.brief(fwd), ""]
     md.append("---")
     md.append("")
@@ -599,6 +660,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md += forward.section(fwd)
     if shadow is not None:
         md += forward.shadow_section(shadow)
+    if spos is not None:
+        md += forward.shortpos_section(spos)
     if stale:
         md.append("---")
         md.append("数据滞后（最新值早于报告日 2 天以上，已沿用最近值）：" + "、".join(f"{META.get(k, ('', k))[1]}（{v:%m-%d}）" for k, v in sorted(stale.items())))
@@ -612,7 +675,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         "texts": r.latest_text, "notes": r.notes,
         "coverage": {l: float(row[f"{l}_coverage"]) for l in LAYERS},
         "vol": {k: v for k, v in vol.items() if k != "ranges"} | {"ranges": vol.get("ranges", [])},
-        "view": _view(store, r, stale, bullets, close, probs),
+        "view": _view(store, r, stale, bullets, close, probs) | {"shortpos": _shortpos_view(spos_vals, spos_back)},
     }
     rec = {
         "data_date": d.date(), "generated_at": utcnow(), "close": close, "composite": float(row["composite"]),

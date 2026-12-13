@@ -177,6 +177,15 @@ CREATE TABLE IF NOT EXISTS shadow_forecasts (
     PRIMARY KEY (data_date, h, event, model)
 );
 
+CREATE TABLE IF NOT EXISTS short_position (
+    data_date DATE PRIMARY KEY,     -- 短线位置（影子预测，只存档、不展示），口径见 scoring/shortpos.py
+    mom DOUBLE,                     -- 短线动能（0～1）
+    crowd DOUBLE,                   -- 多空拥挤（0～1）
+    code_version VARCHAR,
+    made_at TIMESTAMP,
+    on_time BOOLEAN
+);
+
 CREATE TABLE IF NOT EXISTS collect_log (
     run_at TIMESTAMP NOT NULL,
     collector VARCHAR NOT NULL,

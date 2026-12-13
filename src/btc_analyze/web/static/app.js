@@ -438,6 +438,38 @@
     return el("div", { class: "table-wrap" }, t);
   }
 
+  // 短线位置（试用）：当天两个信号的档位 + 7 / 14 天前存档档位的到期回看（数据来自存档日报 view.shortpos）
+  function shortposCard(sp) {
+    const zoneOf = (x) => (x.tone == null ? el("span", { class: "muted" }, "—")
+      : el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}` },
+        x.tone ? el("span", { class: "zm", "aria-hidden": "true" }, x.tone > 0 ? "▲" : "▼") : null, x.label));
+    const rows = sp.signals.map((x) => {
+      const bt = (h) => {
+        const b = (x.backtest || []).find((y) => y.h === h);
+        return b ? `${pct(b.up, false)}（全部 ${pct(b.base, false)}）` : "—";
+      };
+      return el("tr", {}, el("td", {}, x.name), el("td", { class: "num" }, pct(x.value, false)), el("td", {}, zoneOf(x)),
+        el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
+    });
+    const kids = [el("h2", {}, "短线位置 ", el("span", { class: "tag", title: "回测有效，前向验证进行中" }, "试用，未经前向验证")),
+      table(["信号", "当前分位", "档位", "回测：该档之后 7 天上涨", "该档之后 14 天上涨"], rows, { numCols: [1, 3, 4] })];
+    if (sp.lookback.length) {
+      const back = sp.lookback.map((b) => el("tr", {},
+        el("td", {}, `${b.h} 天前（${b.date.slice(5)}）`),
+        ...b.signals.map((x) => el("td", {}, zoneOf(x))),
+        el("td", { class: `num ${signCls(b.ret)}` }, pct(b.ret, true, 1) + (b.on_time ? "" : "（补记）"))));
+      kids.push(el("h3", {}, "到期回看"),
+        table(["存档日", ...sp.signals.map((x) => x.name), "之后实际涨跌"], back, { numCols: [sp.signals.length + 1] }));
+    } else {
+      kids.push(el("p", { class: "muted" }, "7 / 14 天前还没有存档，记录满 7 天后这里会显示当时的档位和之后的实际涨跌。"));
+    }
+    kids.push(el("p", { class: "hint" },
+      "短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，不是超买）；2022-10 以来效果减半。"
+      + "多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，越拥挤之后越容易跌。"
+      + "只是短线时机参考，不进综合分；两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币。累计前向成绩见日报全文第 9 节。"));
+    return el("div", { class: "card" }, ...kids);
+  }
+
   async function render() {
     const d = S.sel, H = S.hist, date = dstr(d);
     const app = $("#app");
@@ -496,6 +528,9 @@
     if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天不显著）。");
     if (view) view.notes.forEach((n) => bl.push(n));
     parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
+
+    // 短线位置（试用）：只有存档日报才有
+    if (view && view.shortpos) parts.push(shortposCard(view.shortpos));
 
     // 实盘记录
     const fw = forwardStats(d);

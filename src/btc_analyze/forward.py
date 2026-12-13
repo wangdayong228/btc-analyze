@@ -11,6 +11,10 @@
 影子预测（shadow_forecasts 表）：回测里证据不够硬的短期信号（scoring/shortmove.py），同样每天存档、到期打分，
 但日报只展示到期成绩、不展示当天概率（网页不显示）。事先定好的转正规则：7 天"跌超 10%"已到期至少 SHADOW_DECIDE_DAYS 天后，
 "DVOL + 多空人数比"的 Brier 比"只用 DVOL"低、且差值的 90% 区间不含 0，才考虑在日报里展示。
+
+短线位置（short_position 表）：短线动能与多空拥挤两个信号（scoring/shortpos.py）。日报当天就展示档位（标明试用），
+每天存档信号值，到期后回看 7 / 14 天前的档位与实际涨跌，并累计前向 IC 和三档的上涨比例。事先定好的规则：7 天期限已到期
+满 SHORTPOS_DECIDE_DAYS 天后，前向 IC 与回测同号且 90% 区间不含 0 则去掉"试用"；前向 IC 与回测反号则撤下；其余继续试用。
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze import config
-from btc_analyze.scoring import prob, shortmove
+from btc_analyze.scoring import prob, shortmove, shortpos
 from btc_analyze.storage import Store, utcnow
 
 log = logging.getLogger(__name__)
@@ -253,4 +257,87 @@ def shadow_section(ev: dict) -> list[str]:
         rows.append(f"| {name} | {x['recorded']} | {x['resolved']} | {x['rate']:.0%} | {bss}{flag} | {x['diff']:+.4f} {ci} | {bt_txt} |")
     md += ["", "| 期限 / 事件 | 已记录 | 已到期 | 实际发生 | 技能分：只用 DVOL / 加多空比 | 加多空比后 Brier 之差（负 = 更好） | 回测技能分 |",
            "|---|---|---|---|---|---|---|", *rows, ""]
+    return md
+
+
+# ---------------- 短线位置（影子） ----------------
+SHORTPOS_DECIDE_DAYS = 365  # 已到期这么多天（7 天期限约 52 段）后按转正规则判断
+
+
+def record_shortpos(store: Store, date: pd.Timestamp, vals: dict, now: datetime | None = None) -> int:
+    """存档 date 这天的短线位置信号（shortpos.values 的输出）；已有记录的日子保持不变。"""
+    if not vals or store._scalar("SELECT count(*) FROM short_position WHERE data_date=?", [date.date()]):
+        return 0
+    now = now or utcnow()
+    on_time, _ = _on_time(date, now)
+    store._all("INSERT INTO short_position (data_date, mom, crowd, code_version, made_at, on_time) "
+               "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+               [date.date(), vals.get("mom"), vals.get("crowd"), code_version(), now, on_time])
+    return 1
+
+
+def evaluate_shortpos(store: Store, close: pd.Series, as_of: pd.Timestamp) -> dict:
+    """短线位置信号截至 as_of 的前向成绩：每个 信号 × 期限 的 IC 与三档上涨比例（只用按时记录的日子）。"""
+    df = store.con.execute("SELECT * FROM short_position ORDER BY data_date").df()
+    out: dict = {"first": None, "rows": []}
+    if df.empty:
+        return out
+    df["data_date"] = pd.to_datetime(df["data_date"])
+    df = df[df["data_date"] <= as_of]
+    if df.empty:
+        return out
+    out["first"] = df["data_date"].min()
+    df = df[df["on_time"]].set_index("data_date")
+    c = close.loc[:as_of]
+    for sig in shortpos.SIGNALS:
+        for h in shortpos.SHADOW_H:
+            x = df[sig].dropna()
+            row = {"sig": sig, "h": h, "recorded": int(len(x)), "backtest": shortpos.BACKTEST.get((sig, h), {})}
+            s = shortpos.stats(x, c, h)
+            row |= s | {"eff": s["n"] / h}
+            out["rows"].append(row)
+    return out
+
+
+def shortpos_lookback(store: Store, close: pd.Series, as_of: pd.Timestamp) -> list[dict]:
+    """7 / 14 天前存档的短线位置，以及之后到 as_of 的实际涨跌（按时与否都列出，供日报回看）。"""
+    out = []
+    c = close.loc[:as_of]
+    if as_of not in c.index:
+        return out
+    for h in shortpos.SHADOW_H:
+        d0 = as_of - pd.Timedelta(days=h)
+        row = store.con.execute("SELECT * FROM short_position WHERE data_date=?", [d0.date()]).df()
+        if row.empty or d0 not in c.index:
+            continue
+        r = row.iloc[0]
+        vals = {s: (None if pd.isna(r[s]) else float(r[s])) for s in shortpos.SIGNALS}
+        out.append({"h": h, "date": d0, "vals": vals, "ret": float(c[as_of] / c[d0] - 1), "on_time": bool(r["on_time"])})
+    return out
+
+
+def shortpos_section(ev: dict) -> list[str]:
+    """第 9 节里的短线位置前向成绩（当天档位与到期回看在"方向概率与短期倾向"一节）。"""
+    md = ["### 短线位置（试用）的前向成绩",
+          "- 短线动能与多空拥挤的当天档位和 7 / 14 天前的回看在「方向概率与短期倾向」一节；这里累计所有已到期记录的成绩。"]
+    if not ev["first"]:
+        return md + ["- 还没有记录。", ""]
+    md.append(f"- 事先定好的规则：7 天期限已到期满 {SHORTPOS_DECIDE_DAYS} 天后，前向 IC 与回测同号且 90% 区间不含 0 则去掉「试用」；"
+              "前向 IC 与回测反号则撤下；其余继续试用。")
+    rows = []
+    for x in ev["rows"]:
+        bt = x["backtest"]
+        lab = shortpos.LABELS[x["sig"]]
+        bt_txt = "—" if not bt else f"IC {bt['ic']:+.2f}；" + " / ".join(f"{lab[i]} {bt['up'][i]:.0%}" for i in range(3))
+        name = f"{shortpos.SIGNALS[x['sig']]} {x['h']} 天"
+        if not x["n"]:
+            rows.append(f"| {name} | {x['recorded']} | 0 | — | — | {bt_txt} |")
+            continue
+        lo, hi = x["ci"]
+        ic = "—" if not np.isfinite(x["ic"]) else f"{x['ic']:+.2f}" + ("" if not np.isfinite(lo) else f"（[{lo:+.2f}, {hi:+.2f}]）")
+        flag = "" if x["eff"] >= MIN_EFF else f"（约 {x['eff']:.1f} 段，样本不足）"
+        ups = " / ".join(f"{lab[i]} {'—' if not np.isfinite(x['up'][i]) else format(x['up'][i], '.0%')}（{x['cnt'][i]}）" for i in range(3))
+        rows.append(f"| {name} | {x['recorded']} | {x['n']} | {ic}{flag} | {ups}；全部 {x['up_all']:.0%} | {bt_txt} |")
+    md += ["", "| 信号 / 期限 | 已记录 | 已到期 | 前向 IC（90% 区间） | 各档到期上涨比例（天数） | 回测 |",
+           "|---|---|---|---|---|---|", *rows, ""]
     return md
