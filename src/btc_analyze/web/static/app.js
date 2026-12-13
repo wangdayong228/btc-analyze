@@ -33,6 +33,50 @@
     String(text).split("**").forEach((part, i) => f.append(i % 2 ? el("strong", {}, part) : document.createTextNode(part)));
     return f;
   }
+  // 行内：**粗体**、*斜体*（全部按 textContent 写入）
+  function inlineMd(text) {
+    const f = document.createDocumentFragment(), re = /\*\*(.+?)\*\*|\*(.+?)\*/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      if (m.index > last) f.append(text.slice(last, m.index));
+      f.append(m[1] != null ? el("strong", {}, m[1]) : el("em", {}, m[2]));
+      last = re.lastIndex;
+    }
+    if (last < text.length) f.append(text.slice(last));
+    return f;
+  }
+  // 日报用到的 Markdown 子集：标题、表格、无序列表、分隔线、段落
+  function renderMd(md) {
+    const out = el("div", { class: "md-body" }), lines = String(md).split("\n");
+    const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+    for (let i = 0; i < lines.length;) {
+      const l = lines[i];
+      if (!l.trim()) { i++; continue; }
+      const h = /^(#{1,4})\s+(.*)$/.exec(l);
+      if (h) { out.append(el(`h${Math.min(h[1].length + 1, 5)}`, {}, inlineMd(h[2]))); i++; continue; }
+      if (/^-{3,}\s*$/.test(l)) { out.append(el("hr")); i++; continue; }
+      if (l.trim().startsWith("|") && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+        const head = cells(l), body = [];
+        i += 2;
+        while (i < lines.length && lines[i].trim().startsWith("|")) body.push(cells(lines[i++]));
+        out.append(el("div", { class: "table-wrap" }, el("table", {},
+          el("thead", {}, el("tr", {}, head.map((c) => el("th", {}, inlineMd(c))))),
+          el("tbody", {}, body.map((r) => el("tr", {}, r.map((c) => el("td", {}, inlineMd(c)))))))));
+        continue;
+      }
+      if (/^\s*- /.test(l)) {
+        const ul = el("ul", { class: "bul" });
+        while (i < lines.length && /^\s*- /.test(lines[i])) ul.append(el("li", {}, inlineMd(lines[i++].replace(/^\s*- /, ""))));
+        out.append(ul);
+        continue;
+      }
+      const para = [];
+      while (i < lines.length && lines[i].trim() && !/^(#{1,4}\s|-{3,}\s*$|\s*- |\s*\|)/.test(lines[i])) para.push(lines[i++]);
+      if (!para.length) para.push(lines[i++]);
+      out.append(el("p", {}, para.flatMap((x, j) => [j ? el("br") : null, inlineMd(x)])));
+    }
+    return out;
+  }
   const svgNS = "http://www.w3.org/2000/svg";
   function sv(tag, attrs = {}, text) {
     const e = document.createElementNS(svgNS, tag);
@@ -491,7 +535,9 @@
         const t = vc && vc.tone !== undefined ? vc.tone : toneOf(v);
         if (t !== null && c.weight !== 0) count[Math.sign(t)] += 1;
         const zone = t === null ? el("span", { class: "muted" }, "—")
-          : el("span", { class: `zone z${t < 0 ? "n" : ""}${Math.abs(t)}` }, vc && vc.zone ? vc.zone : TONE_NAMES[t]);
+          : el("span", { class: `zone z${t < 0 ? "n" : ""}${Math.abs(t)}` },
+            t ? el("span", { class: "zm", "aria-hidden": "true" }, (t > 0 ? "▲" : "▼").repeat(Math.abs(t))) : null,
+            vc && vc.zone ? vc.zone : TONE_NAMES[t]);
         return el("tr", { class: c.weight === 0 ? "off" : "" },
           el("td", { title: c.rule }, c.label),
           el("td", {}, vc ? vc.text : el("span", { class: "muted" }, "—")),
@@ -523,7 +569,8 @@
         el("div", { class: "card levels" }, el("h2", {}, "关键位"), table(["", "价位", "距现价", "分数", "来源"], lvRows, { numCols: [1, 2, 3] })),
         el("div", { class: "card" }, el("h2", {}, "情景"), el("ul", { class: "bul" }, view.scenarios.map((x) => el("li", {}, rich(x)))),
           view.stale.length ? el("p", { class: "hint" }, "数据滞后（已沿用最近值）：" + view.stale.map((s) => `${s.name}（${s.date.slice(5)}）`).join("、")) : null)));
-      parts.push(el("div", { class: "card" }, el("details", {}, el("summary", {}, "日报原文（Markdown）"), el("pre", { class: "md" }, rep.markdown))));
+      parts.push(el("div", { class: "card" }, el("details", {}, el("summary", {}, "日报全文"), renderMd(rep.markdown),
+        el("details", { style: "margin-top:12px" }, el("summary", {}, "Markdown 源码"), el("pre", { class: "md" }, rep.markdown)))));
     }
 
     app.replaceChildren(...parts);
