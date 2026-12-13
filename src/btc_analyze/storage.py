@@ -149,6 +149,21 @@ CREATE TABLE IF NOT EXISTS daily_reports (
     state VARCHAR                   -- 周期状态（regime.STATES）
 );
 
+-- 前向验证：每天日报给出的上涨概率，每个数据日、每个期限只记第一次（之后重算日报不覆盖）
+CREATE TABLE IF NOT EXISTS forecasts (
+    data_date DATE NOT NULL,        -- 预测所依据的日线收盘日
+    h INTEGER NOT NULL,             -- 期限（天）
+    p DOUBLE,                       -- 上涨概率
+    base DOUBLE,                    -- 当时的历史基准率
+    composite DOUBLE,
+    conclusion VARCHAR,
+    weights_version VARCHAR,
+    code_version VARCHAR,           -- git 短哈希，-dirty 表示有未提交改动
+    made_at TIMESTAMP,              -- 生成时间（UTC）
+    on_time BOOLEAN,                -- 是否在收盘后 48 小时内做出（补跑的不参与打分）
+    PRIMARY KEY (data_date, h)
+);
+
 CREATE TABLE IF NOT EXISTS collect_log (
     run_at TIMESTAMP NOT NULL,
     collector VARCHAR NOT NULL,

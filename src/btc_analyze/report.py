@@ -7,6 +7,7 @@ import json
 import numpy as np
 import pandas as pd
 
+from btc_analyze import forward
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
 from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime
@@ -352,11 +353,15 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     from btc_analyze.backtest import EVAL_START
     dr = regime.drawdown_risk(r.layers["C"].iloc[:-1].loc[EVAL_START:], r.indicators["price"])
     probs = prob.up_probability(r.layers["composite"], r.indicators["price"], d, EVAL_START)
+    # 先存档当天的预测（只记第一次），再统计截至当天的前向成绩
+    forward.record(store, d, probs, float(row["composite"]), r.conclusion, r.weights_info.get("version", ""))
+    fwd = forward.evaluate(store, r.indicators["price"], d)
     md += _headline(r, close, states, st, vol, dr, probs)
     md.append("")
     md += _cycle_section(r, states, st)
     md += _risk_section(r, close, vol, dr)
     md += _short_term(r, probs)
+    md += [forward.brief(fwd), ""]
     md.append("---")
     md.append("")
     md.append("以下为明细。")
@@ -463,6 +468,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md.append("## 8. 判断复盘")
     md += _review(store, r, close)
     md.append("")
+    md += forward.section(fwd)
     if stale:
         md.append("---")
         md.append("数据滞后（最新值早于报告日 2 天以上，已沿用最近值）：" + "、".join(f"{META.get(k, ('', k))[1]}（{v:%m-%d}）" for k, v in sorted(stale.items())))

@@ -119,6 +119,35 @@
   }
 
   // ---------- 预计算 ----------
+  // 前向验证：只用所选日期当天已经揭晓的预测（与 forward.evaluate 同口径）
+  function forwardStats(d) {
+    const F = S.idx.forward;
+    if (!F || !F.records.length) return null;
+    const recs = F.records.map(([date, h, p, base, onTime, ver]) => ({ i: didx(date), date, h, p, base, onTime, ver })).filter((r) => r.i <= d);
+    if (!recs.length) return null;
+    const days = new Set(recs.map((r) => r.date));
+    const late = new Set(recs.filter((r) => !r.onTime).map((r) => r.date));
+    const hs = S.idx.prob.horizons.slice().sort((a, b) => b - a).map((h) => {
+      const g = recs.filter((r) => r.h === h && r.onTime);
+      const done = g.filter((r) => r.i + h <= d && fin(S.hist.price[r.i]) && fin(S.hist.price[r.i + h]));
+      const wait = g.filter((r) => r.i + h > d);
+      const row = { h, recorded: g.length, resolved: done.length, eff: done.length / h,
+        nextDue: wait.length ? dstr(Math.min(...wait.map((r) => r.i)) + h) : null, bt: S.idx.prob.backtest[String(h)] };
+      row.enough = row.eff >= F.min_eff;
+      if (done.length) {
+        const y = done.map((r) => (S.hist.price[r.i + h] > S.hist.price[r.i] ? 1 : 0));
+        const bs = mean(done.map((r, k) => (r.p - y[k]) ** 2)), bb = mean(done.map((r, k) => (r.base - y[k]) ** 2));
+        const e = S.idx.prob.edge;
+        const hi = done.map((r, k) => [r.p - r.base >= e, y[k]]).filter((x) => x[0]);
+        const lo = done.map((r, k) => [r.p - r.base <= -e, y[k]]).filter((x) => x[0]);
+        Object.assign(row, { bss: bb > 0 ? 1 - bs / bb : null, up: mean(y), pMean: mean(done.map((r) => r.p)),
+          hiN: hi.length, hiUp: hi.length ? mean(hi.map((x) => x[1])) : null, loN: lo.length, loUp: lo.length ? mean(lo.map((x) => x[1])) : null });
+      }
+      return row;
+    });
+    return { first: recs[0].date, days: days.size, late: late.size, hs };
+  }
+
   function prepare() {
     const H = S.hist, n = H.price.length;
     S.n = n;
@@ -315,6 +344,36 @@
     if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天不显著）。");
     if (view) view.notes.forEach((n) => bl.push(n));
     parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
+
+    // 实盘记录
+    const fw = forwardStats(d);
+    {
+      const kids = [el("h2", {}, "实盘记录（前向验证）")];
+      if (!fw) {
+        kids.push(el("p", {}, "该日之前还没有存档的预测。每份日报第一次生成时会把上涨概率原样存下来，到期后用真实价格打分。"));
+      } else {
+        kids.push(el("p", {}, `自 ${fw.first} 起已记录 ${fw.days} 天的预测（只记每天第一次生成的日报，之后重算不覆盖）`
+          + (fw.late ? `；其中 ${fw.late} 天是补跑的，不参与打分` : "") + "。统计截至所选日期。"));
+        const rows = fw.hs.map((x) => {
+          const bt = x.bt ? pct(x.bt.bss, true, 1) : "—";
+          if (!x.resolved) {
+            return el("tr", {}, el("td", {}, `${x.h} 天`), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, 0),
+              el("td", {}, x.nextDue ? `第一批结果 ${x.nextDue} 起` : "—"), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
+          }
+          const tilt = [];
+          if (x.hiN) tilt.push(`偏多 ${x.hiN} 天 → 上涨 ${pct(x.hiUp, false)}`);
+          if (x.loN) tilt.push(`偏空 ${x.loN} 天 → 上涨 ${pct(x.loUp, false)}`);
+          const note = `实际上涨 ${pct(x.up, false)}，平均预测 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
+          return el("tr", {}, el("td", {}, `${x.h} 天`), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, x.resolved),
+            el("td", {}, note),
+            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${pct(x.bss, true, 1)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
+            el("td", { class: "num" }, bt));
+        });
+        kids.push(table(["期限", "已记录", "已到期", "结果", "技能分（实盘）", "技能分（回测）"], rows, { numCols: [1, 2, 4, 5] }));
+        kids.push(el("p", { class: "hint" }, `技能分 > 0 表示比"永远报历史基准"准。相邻日子的预测高度重叠，有效样本约为 已到期天数 ÷ 期限，少于 ${S.idx.forward.min_eff} 段时只作观察，不能说明好坏。`));
+      }
+      parts.push(el("div", { class: "card" }, ...kids));
+    }
 
     // 事后回看
     const hs = [];

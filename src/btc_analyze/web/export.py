@@ -3,6 +3,7 @@
 - index.json：元数据（日期范围、存档日期、状态定义、阈值、子项与权重）
 - history.json：逐日序列（价格、DVOL、四层得分、综合分、子项分数），列式存储
 - reports/<日期>.json：存档日报（结论、结构化内容、Markdown 原文）
+- index.json 的 forward：前向验证记录（每天第一次给出的上涨概率），打分在浏览器里按所选日期计算
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from btc_analyze import config
+from btc_analyze import config, forward
 from btc_analyze.backtest import EVAL_START
 from btc_analyze.scoring import CONCLUSIONS, load_indicators, load_weights, prob, regime
 from btc_analyze.scoring.components import COMPONENTS, LAYERS
@@ -91,6 +92,12 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
         "weights_version": winfo.get("version", ""),
         "prob": {"horizons": list(prob.HORIZONS), "lam": prob.LAM, "min_train": prob.MIN_TRAIN, "edge": prob.EDGE,
                  "backtest": {str(k): v for k, v in prob.BACKTEST.items()}},
+    }
+    fc = forward.load(store)
+    index["forward"] = {
+        "min_eff": forward.MIN_EFF, "on_time_hours": forward.ON_TIME_HOURS,
+        "records": [[f"{r.data_date:%Y-%m-%d}", int(r.h), _num(r.p), _num(r.base), bool(r.on_time), r.weights_version]
+                    for r in fc.itertuples()],
     }
     _write(site_dir / "history.json", history)
     _write(site_dir / "index.json", index)
