@@ -164,6 +164,21 @@ CREATE TABLE IF NOT EXISTS forecasts (
     PRIMARY KEY (data_date, h)
 );
 
+-- 前向验证：每天日报给出的 90 天深跌概率（周期层 + 趋势层 → 逻辑回归，口径见 scoring/regime.py），只记第一次
+CREATE TABLE IF NOT EXISTS dd_forecasts (
+    data_date DATE NOT NULL,
+    h INTEGER NOT NULL,             -- 期限（天）
+    thr DOUBLE NOT NULL,            -- 跌幅阈值，如 0.2 = 期限内收盘最低点比当天收盘低 20% 以上
+    p DOUBLE,
+    base DOUBLE,                    -- 当时的历史基准率
+    c DOUBLE,                       -- 当天周期层、趋势层得分
+    t DOUBLE,
+    code_version VARCHAR,
+    made_at TIMESTAMP,
+    on_time BOOLEAN,
+    PRIMARY KEY (data_date, h, thr)
+);
+
 CREATE TABLE IF NOT EXISTS shadow_forecasts (
     data_date DATE NOT NULL,        -- 影子预测（只存档、不展示），口径见 scoring/shortmove.py
     h INTEGER NOT NULL,

@@ -264,6 +264,33 @@
     return { first: recs[0].date, days: days.size, late: late.size, hs };
   }
 
+  // 深跌概率的前向成绩（与 forward.evaluate_dd 一致）：发生 = 之后 h 天收盘最低点比当天低 thr 以上
+  function ddForwardStats(d) {
+    const recs = ((S.idx.forward && S.idx.forward.dd_records) || [])
+      .map(([date, h, thr, p, base, onTime]) => ({ i: didx(date), date, h, thr, p, base, onTime })).filter((r) => r.i <= d);
+    if (!recs.length) return null;
+    const keys = [...new Set(recs.map((r) => `${r.h}|${r.thr}`))];
+    const rows = keys.map((k) => {
+      const [h, thr] = k.split("|").map(Number);
+      const g = recs.filter((r) => r.h === h && r.thr === thr && r.onTime);
+      const done = g.filter((r) => r.i + h <= d && fin(S.dd90[r.i]));
+      const wait = g.filter((r) => r.i + h > d);
+      const row = { h, thr, recorded: g.length, resolved: done.length, eff: done.length / h,
+        nextDue: wait.length ? dstr(Math.min(...wait.map((r) => r.i)) + h) : null, bt: S.idx.drawdown.backtest[String(thr)] };
+      row.enough = row.eff >= S.idx.forward.min_eff;
+      if (done.length) {
+        const y = done.map((r) => (S.dd90[r.i] < -thr ? 1 : 0)), e = S.idx.prob.edge;
+        const bs = mean(done.map((r, k2) => (r.p - y[k2]) ** 2)), bb = mean(done.map((r, k2) => (r.base - y[k2]) ** 2));
+        const hi = done.map((r, k2) => [r.p - r.base >= e, y[k2]]).filter((x) => x[0]);
+        const lo = done.map((r, k2) => [r.p - r.base <= -e, y[k2]]).filter((x) => x[0]);
+        Object.assign(row, { bss: bb > 0 ? 1 - bs / bb : null, rate: mean(y), pMean: mean(done.map((r) => r.p)),
+          hiN: hi.length, hiRate: hi.length ? mean(hi.map((x) => x[1])) : null, loN: lo.length, loRate: lo.length ? mean(lo.map((x) => x[1])) : null });
+      }
+      return row;
+    });
+    return { first: recs[0].date, rows };
+  }
+
   function prepare() {
     const H = S.hist, n = H.price.length;
     S.n = n;
@@ -615,6 +642,27 @@
         });
         kids.push(table(["期限", "已记录", "已到期", "结果", "技能分（实盘）", "技能分（回测）"], rows, { numCols: [1, 2, 4, 5] }));
         kids.push(el("p", { class: "hint" }, `技能分 > 0 表示比"永远报历史基准"准。相邻日子的预测高度重叠，有效样本约为 已到期天数 ÷ 期限，少于 ${S.idx.forward.min_eff} 段时只作观察，不能说明好坏。`));
+      }
+      const dfw = ddForwardStats(d);
+      if (dfw) {
+        kids.push(el("h3", {}, `90 天深跌概率（自 ${dfw.first} 起存档）`));
+        const rows = dfw.rows.map((x) => {
+          const bt = x.bt ? pct(x.bt.bss, true, 1) : "—", name = `跌超 ${pct(x.thr, false)}`;
+          if (!x.resolved) {
+            return el("tr", {}, el("td", {}, name), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, 0),
+              el("td", {}, x.nextDue ? `第一批结果 ${x.nextDue} 起` : "—"), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
+          }
+          const tilt = [];
+          if (x.hiN) tilt.push(`概率高于基准 ${x.hiN} 天 → 发生 ${pct(x.hiRate, false)}`);
+          if (x.loN) tilt.push(`低于基准 ${x.loN} 天 → 发生 ${pct(x.loRate, false)}`);
+          const note = `实际发生 ${pct(x.rate, false)}，平均预测 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
+          return el("tr", {}, el("td", {}, name), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, x.resolved),
+            el("td", {}, note),
+            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${pct(x.bss, true, 1)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
+            el("td", { class: "num" }, bt));
+        });
+        kids.push(table(["事件", "已记录", "已到期", "结果", "技能分（实盘）", "技能分（回测）"], rows, { numCols: [1, 2, 4, 5] }));
+        kids.push(el("p", { class: "hint" }, "发生 = 之后 90 天里的收盘最低点比当天收盘跌幅超过阈值，与回测口径一致。"));
       }
       parts.push(el("div", { class: "card" }, ...kids));
     }

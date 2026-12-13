@@ -12,6 +12,10 @@
 但日报只展示到期成绩、不展示当天概率（网页不显示）。事先定好的转正规则：7 天"跌超 10%"已到期至少 SHADOW_DECIDE_DAYS 天后，
 "DVOL + 多空人数比"的 Brier 比"只用 DVOL"低、且差值的 90% 区间不含 0，才考虑在日报里展示。
 
+深跌概率（dd_forecasts 表）：日报的 90 天深跌风险（scoring/regime.py 的 drawdown_probability），每天第一次的概率原样存档。
+到期（数据日 + 90 天的收盘价已知）后，发生 = 这 90 天里收盘最低点比数据日收盘低 thr 以上，与回测口径一致（用收盘价，不用盘中最低价）。
+打分方法与上涨概率相同。这个模型是 2026-12-13 从 6 个方案里看过结果后选的，前向成绩是检验它的主要依据。
+
 短线位置（short_position 表）：短线动能与多空拥挤两个信号（scoring/shortpos.py）。日报当天就展示档位（标明试用），
 每天存档信号值，到期后回看 7 / 14 天前的档位与实际涨跌，并累计前向 IC 和三档的上涨比例。事先定好的规则：7 天期限已到期
 满 SHORTPOS_DECIDE_DAYS 天后，前向 IC 与回测同号且 90% 区间不含 0 则去掉"试用"；前向 IC 与回测反号则撤下；其余继续试用。
@@ -27,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze import config
-from btc_analyze.scoring import prob, shortmove, shortpos
+from btc_analyze.scoring import prob, regime, shortmove, shortpos
 from btc_analyze.storage import Store, utcnow
 
 log = logging.getLogger(__name__)
@@ -168,6 +172,104 @@ def section(ev: dict) -> list[str]:
               f"少于 {MIN_EFF} 段时只作观察，不能说明好坏。")
     md.append("")
     return md
+
+
+# ---------------- 深跌概率 ----------------
+def record_dd(store: Store, date: pd.Timestamp, ddp: list[dict], c: float, t: float, h: int = regime.DD_H,
+              now: datetime | None = None) -> int:
+    """存档 date 这天的深跌概率（regime.drawdown_probability 的输出）；已有记录的阈值保持不变。"""
+    now = now or utcnow()
+    on_time, _ = _on_time(date, now)
+    ver = code_version()
+    n = 0
+    for x in ddp:
+        if x.get("p") is None:
+            continue
+        key = [date.date(), int(h), float(x["thr"])]
+        if store._scalar("SELECT count(*) FROM dd_forecasts WHERE data_date=? AND h=? AND thr=?", key):
+            continue
+        store._all("INSERT INTO dd_forecasts (data_date, h, thr, p, base, c, t, code_version, made_at, on_time) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                   key + [float(x["p"]), float(x["base"]), float(c), float(t), ver, now, on_time])
+        n += 1
+    return n
+
+
+def load_dd(store: Store) -> pd.DataFrame:
+    df = store.con.execute("SELECT * FROM dd_forecasts ORDER BY data_date, thr").df()
+    if not df.empty:
+        df["data_date"] = pd.to_datetime(df["data_date"])
+    return df
+
+
+def evaluate_dd(store: Store, price: pd.Series, as_of: pd.Timestamp) -> dict:
+    """深跌概率截至 as_of 的前向成绩，按阈值汇总。"""
+    df = load_dd(store)
+    out: dict = {"first": None, "rows": []}
+    df = df[df["data_date"] <= as_of] if not df.empty else df
+    if df.empty:
+        return out
+    out["first"] = df["data_date"].min()
+    px = regime._daily(price.loc[:as_of])
+    for (h, thr), g0 in df[df["on_time"]].groupby(["h", "thr"]):
+        target = g0["data_date"] + pd.Timedelta(days=int(h))
+        done = (target <= as_of).to_numpy()
+        g = g0[done]
+        y = np.array([px.loc[d + pd.Timedelta(days=1): d + pd.Timedelta(days=int(h))].min() / px.loc[d] - 1 < -thr
+                      for d in g["data_date"]], dtype=float)
+        nxt = target[~done]
+        row = {"h": int(h), "thr": float(thr), "recorded": int(len(g0)), "resolved": int(len(g)),
+               "next_due": nxt.min() if len(nxt) else None, "eff": len(g) / h, "enough": len(g) / h >= MIN_EFF,
+               "backtest": regime.DD_BACKTEST.get(float(thr), {})}
+        if len(g):
+            p, b = g["p"].to_numpy(), g["base"].to_numpy()
+            bs, bb = float(np.mean((p - y) ** 2)), float(np.mean((b - y) ** 2))
+            hi, lo = p - b >= prob.EDGE, p - b <= -prob.EDGE
+            row |= {"bss": (1 - bs / bb) if bb > 0 else None, "rate": float(y.mean()), "p_mean": float(p.mean()),
+                    "hi_n": int(hi.sum()), "hi_rate": float(y[hi].mean()) if hi.any() else None,
+                    "lo_n": int(lo.sum()), "lo_rate": float(y[lo].mean()) if lo.any() else None}
+        out["rows"].append(row)
+    return out
+
+
+def dd_brief(ev: dict) -> str:
+    if not ev["first"]:
+        return "深跌概率的实盘记录：今天开始存档，到期后自动打分（见第 9 节）。"
+    parts = []
+    for x in ev["rows"]:
+        if not x["resolved"]:
+            due = f"，{x['next_due']:%Y-%m-%d} 起陆续揭晓" if x["next_due"] is not None else ""
+            parts.append(f"跌超 {x['thr']:.0%} 已记录 {x['recorded']} 天、尚无到期{due}")
+        else:
+            bss = "—" if x.get("bss") is None else f"{x['bss']:+.0%}"
+            parts.append(f"跌超 {x['thr']:.0%} 已到期 {x['resolved']} 天、技能分 {bss}" + ("" if x["enough"] else "（样本不足）"))
+    return f"深跌概率的实盘记录（自 {ev['first']:%Y-%m-%d}）：" + "；".join(parts) + "。详见第 9 节。"
+
+
+def dd_section(ev: dict) -> list[str]:
+    """第 9 节里的深跌概率前向成绩。"""
+    md = ["### 90 天深跌概率"]
+    if not ev["first"]:
+        return md + ["- 还没有记录。从今天起每份日报的深跌概率都会原样存档，到期后自动打分。", ""]
+    md.append(f"- 自 {ev['first']:%Y-%m-%d} 起存档。发生 = 之后 90 天里的收盘最低点比当天收盘跌幅超过阈值，与回测口径一致。")
+    rows = []
+    for x in ev["rows"]:
+        bt = x["backtest"]
+        bt_txt = f"{bt['bss']:+.1%}" if bt else "—"
+        if not x["resolved"]:
+            due = f"{x['next_due']:%Y-%m-%d} 起" if x["next_due"] is not None else "—"
+            rows.append(f"| 跌超 {x['thr']:.0%} | {x['recorded']} | 0 | 第一批结果 {due} | — | {bt_txt} |")
+            continue
+        tilt = []
+        if x["hi_n"]:
+            tilt.append(f"概率高于基准 {x['hi_n']} 天 → 发生 {x['hi_rate']:.0%}")
+        if x["lo_n"]:
+            tilt.append(f"低于基准 {x['lo_n']} 天 → 发生 {x['lo_rate']:.0%}")
+        note = f"实际发生 {x['rate']:.0%}，平均预测 {x['p_mean']:.0%}" + ("；" + "，".join(tilt) if tilt else "")
+        bss = "—" if x.get("bss") is None else f"{x['bss']:+.1%}"
+        flag = "" if x["enough"] else f"（约 {x['eff']:.1f} 段，样本不足）"
+        rows.append(f"| 跌超 {x['thr']:.0%} | {x['recorded']} | {x['resolved']} | {note} | {bss}{flag} | {bt_txt} |")
+    return md + ["", "| 事件 | 已记录 | 已到期 | 结果 | 技能分（实盘） | 技能分（回测） |", "|---|---|---|---|---|---|", *rows, ""]
 
 
 # ---------------- 影子预测 ----------------

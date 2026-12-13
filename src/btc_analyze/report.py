@@ -561,10 +561,13 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         log.exception("短线位置记录失败")
         spos_vals, spos_back, spos = None, [], None
     ddp = regime.drawdown_probability(r.layers, r.indicators["price"], d, EVAL_START)
+    forward.record_dd(store, d, ddp, float(row["C"]), float(row["T"]))
+    dd_ev = forward.evaluate_dd(store, r.indicators["price"], d)
     md += _headline(r, close, states, st, vol, dr, probs, ddp)
     md.append("")
     md += _cycle_section(r, states, st)
     md += _risk_section(r, close, vol, dr, ddp)
+    md += [forward.dd_brief(dd_ev), ""]
     md += _short_term(r, probs)
     if spos_vals is not None:
         md += _shortpos_lines(spos_vals, spos_back)
@@ -678,6 +681,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md += _review(store, r, close)
     md.append("")
     md += forward.section(fwd)
+    md += forward.dd_section(dd_ev)
     if shadow is not None:
         md += forward.shadow_section(shadow)
     if spos is not None:

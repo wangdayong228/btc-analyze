@@ -3,7 +3,7 @@
 - index.json：元数据（日期范围、存档日期、状态定义、阈值、子项与权重）
 - history.json：逐日序列（价格、DVOL、四层得分、综合分、子项分数），列式存储
 - reports/<日期>.json：存档日报（结论、结构化内容、Markdown 原文）
-- index.json 的 forward：前向验证记录（每天第一次给出的上涨概率），打分在浏览器里按所选日期计算
+- index.json 的 forward：前向验证记录（每天第一次给出的上涨概率、深跌概率），打分在浏览器里按所选日期计算
 """
 
 from __future__ import annotations
@@ -102,6 +102,8 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
         "min_eff": forward.MIN_EFF, "on_time_hours": forward.ON_TIME_HOURS,
         "records": [[f"{r.data_date:%Y-%m-%d}", int(r.h), _num(r.p), _num(r.base), bool(r.on_time), r.weights_version]
                     for r in fc.itertuples()],
+        "dd_records": [[f"{r.data_date:%Y-%m-%d}", int(r.h), float(r.thr), _num(r.p), _num(r.base), bool(r.on_time)]
+                       for r in forward.load_dd(store).itertuples()],
     }
     _write(site_dir / "history.json", history)
     _write(site_dir / "index.json", index)
