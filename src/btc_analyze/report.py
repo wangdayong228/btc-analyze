@@ -315,7 +315,7 @@ def _score_lines(r: ScoreResult, probs: list[dict]) -> list[str]:
 
 
 def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame, vol: dict, dr: pd.DataFrame,
-              probs: list[dict]) -> list[str]:
+              probs: list[dict], ddp: list[dict]) -> list[str]:
     row = r.layers.loc[r.date]
     key = states.iloc[-1]
     md = ["## 一句话结论"]
@@ -323,13 +323,12 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
         md.append("周期状态：数据不足")
         return md
     name, desc = regime.STATES[key]
-    bucket = regime.risk_bucket(row["C"])
-    risk = dr.loc[bucket] if bucket in dr.index else None
-    level = "—" if risk is None else ("高" if risk["gt30"] >= 0.3 else "中" if risk["gt30"] >= 0.1 else "低")
+    d20 = next((x for x in ddp if x["thr"] == 0.2), {})
+    level = regime.dd_level(d20.get("p"))
     v30 = next((x for x in vol.get("ranges", []) if x["days"] == 30), None)
     vtxt = f"±{(np.exp(v30['sigma']) - 1) * 100:.0f}%（1σ）" if v30 else "—"
     p90 = next((x for x in probs if x["h"] == 90), {})
-    md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌（>30%）风险：**{level}** ｜ 30 天波动 **{vtxt}** ｜ "
+    md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌风险：**{level}**{f"（跌超 20% 的概率 {d20['p']:.0%}）" if d20.get("p") is not None else ""} ｜ 30 天波动 **{vtxt}** ｜ "
               f"90 天上涨概率（参考）：{_prob_text(p90)}")
     md.append("")
     if p90.get("p") is not None:
@@ -339,9 +338,7 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
     s, a = st.loc[key], st.loc["all"]
     md.append(f"- 历史上处于「{name}」的 {int(s['days'])} 天（{int(s['episodes'])} 段）：之后 180 天上涨占比 {s['up180']:.0%}、平均 {s['mean180']:+.0%}；"
               f"365 天上涨占比 {s['up365']:.0%}、平均 {s['mean365']:+.0%}（{int(s['ep365'])} 段）。全部日子分别为 {a['up180']:.0%} / {a['up365']:.0%}。")
-    if risk is not None:
-        md.append(f"- 周期层处于「{bucket}」档：历史上之后 90 天最大回撤中位 {risk['median']:+.0%}，跌超 30% 的比例 {risk['gt30']:.0%}"
-                  f"（全部日子 {a['dd90_gt30']:.0%}）。")
+    md += _dd_lines(r, ddp)
     if s["ep365"] < regime.MIN_EPISODES:
         md.append(f"- ⚠ 该状态历史上只有 {int(s['ep365'])} 段完整的一年后数据，统计参考价值有限。")
     else:
@@ -375,9 +372,31 @@ def _cycle_section(r: ScoreResult, states: pd.Series, st: pd.DataFrame) -> list[
     return md + [""]
 
 
-def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame) -> list[str]:
+def _dd_text(ddp: list[dict]) -> str:
+    return " / ".join(f"跌超 {x['thr']:.0%}：**{x['p']:.0%}**（历史平均 {x['base']:.0%}）" for x in ddp if x.get("p") is not None)
+
+
+def _dd_lines(r: ScoreResult, ddp: list[dict]) -> list[str]:
+    """深跌风险：周期层 + 趋势层 → 逻辑回归的概率。"""
+    if not any(x.get("p") is not None for x in ddp):
+        return []
+    row = r.layers.loc[r.date]
+    bt = regime.DD_BACKTEST
+    return [f"- 90 天内最大跌幅（相对今天收盘，看途中最低点）{_dd_text(ddp)}。由周期层（{row['C']:+.2f}）和趋势层（{row['T']:+.2f}）估计："
+            "趋势向下时中途深跌明显更常见，但估值到了很低估档，不论趋势都很少再深跌。"
+            f"回测（2019 年起逐日样本外）技能分：跌超 20% {bt[0.2]['bss']:+.0%}（明显好于基准），跌超 30% {bt[0.3]['bss']:+.0%}（不显著）。"]
+
+
+def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp: list[dict]) -> list[str]:
     bucket = regime.risk_bucket(r.layers.loc[r.date, "C"])
-    md = ["## 风险与波动", "", "未来 90 天最大回撤（按周期层分档的历史统计）：", "",
+    bt = regime.DD_BACKTEST
+    md = ["## 风险与波动", ""]
+    if any(x.get("p") is not None for x in ddp):
+        md += [f"未来 90 天内最大跌幅的概率（周期层 + 趋势层 → 逻辑回归，只用今天已知结果的历史，每天重新估计）：{_dd_text(ddp)}。"
+               f"深跌风险的高 / 中 / 低按跌超 20% 的概率分：≥ {regime.DD_LEVELS[0][0]:.0%} 高，≥ {regime.DD_LEVELS[1][0]:.0%} 中，其余低。"
+               f"回测技能分：跌超 20% {bt[0.2]['bss']:+.1%}（原来按周期层分档统计为 {bt[0.2]['old']:+.1%}），"
+               f"跌超 30% {bt[0.3]['bss']:+.1%}（原来 {bt[0.3]['old']:+.1%}，两者与基准之差都不显著）。", ""]
+    md += ["参考：按周期层分档的历史统计（不含趋势层）：", "",
           "| | 周期层分档 | 中位数 | 最差 10% | 跌超 20% | 跌超 30% |", "|---|---|---|---|---|---|"]
     for k, x in dr.iterrows():
         md.append(f"| {'▶' if k == bucket else ''} | {k} | {x['median']:+.0%} | {x['p10']:+.0%} | {x['gt20']:.0%} | {x['gt30']:.0%} |")
@@ -448,7 +467,7 @@ def _shortpos_view(vals: dict | None, back: list[dict]) -> dict | None:
                              for h in shortpos.SHADOW_H]
         signals.append(x)
     return {"signals": signals,
-            "lookback": [{"h": b["h"], "date": f"{b['date']:%Y-%m-%d}", "ret": b["ret"], "on_time": b["on_time"],
+            "lookback": [{"h": b["h"], "date": f"{b['date']:%Y-%m-%d}", "ret": b["ret"], "source": b["source"],
                           "signals": [sig(s, b["vals"].get(s)) for s in shortpos.SIGNALS]} for b in back]}
 
 
@@ -466,7 +485,7 @@ def _shortpos_lines(vals: dict, back: list[dict]) -> list[str]:
         md.append(f"| {name} | {v:.0%} | {_shortpos_cell(sig, v)} | {' | '.join(cells)} |")
     md.append("")
     for b in back:
-        mark = "" if b["on_time"] else "（补记，不计入成绩）"
+        mark = {"on_time": "", "late": "（补记，不计入成绩）", "recomputed": "（回算，不计入成绩）"}[b["source"]]
         sigs = "、".join(f"{shortpos.SIGNALS[s]} {_shortpos_cell(s, b['vals'].get(s))}" for s in shortpos.SIGNALS)
         md.append(f"- {b['h']} 天前（{b['date']:%m-%d}）：{sigs} → 之后 {b['h']} 天 **{b['ret']:+.1%}**{mark}")
     md += ["- 短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，"
@@ -536,15 +555,16 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         ohlc = shortmove.load_ohlc(store)
         spos_vals = shortpos.values(ohlc, r.indicators, d)
         forward.record_shortpos(store, d, spos_vals)
-        spos_back = forward.shortpos_lookback(store, ohlc["close"], d)
+        spos_back = forward.shortpos_lookback(store, ohlc, r.indicators, d)
         spos = forward.evaluate_shortpos(store, ohlc["close"], d)
     except Exception:  # noqa: BLE001
         log.exception("短线位置记录失败")
         spos_vals, spos_back, spos = None, [], None
-    md += _headline(r, close, states, st, vol, dr, probs)
+    ddp = regime.drawdown_probability(r.layers, r.indicators["price"], d, EVAL_START)
+    md += _headline(r, close, states, st, vol, dr, probs, ddp)
     md.append("")
     md += _cycle_section(r, states, st)
-    md += _risk_section(r, close, vol, dr)
+    md += _risk_section(r, close, vol, dr, ddp)
     md += _short_term(r, probs)
     if spos_vals is not None:
         md += _shortpos_lines(spos_vals, spos_back)

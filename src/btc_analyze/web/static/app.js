@@ -168,6 +168,55 @@
     }
     return [a, b];
   }
+  // 多变量版本（与 prob.fit 一致：只收缩斜率），X 为行数组；返回 [截距, 斜率...]
+  function fitLogitN(X, ys) {
+    const n = X.length, k = X[0].length + 1, lam = S.idx.prob.lam * n / 365;
+    const reg = Array.from({ length: k }, (_, j) => (j ? lam : lam * 1e-6));
+    let w = new Array(k).fill(0);
+    for (let it = 0; it < 50; it++) {
+      const g = w.map((v, j) => reg[j] * v), Hm = Array.from({ length: k }, (_, a) => Array.from({ length: k }, (_, b) => (a === b ? reg[a] : 0)));
+      for (let i = 0; i < n; i++) {
+        const x = [1, ...X[i]];
+        const p = 1 / (1 + Math.exp(-x.reduce((s2, v, j) => s2 + v * w[j], 0))), q = p * (1 - p), r = p - ys[i];
+        for (let a = 0; a < k; a++) { g[a] += r * x[a]; for (let b = 0; b < k; b++) Hm[a][b] += q * x[a] * x[b]; }
+      }
+      // 高斯消元解 Hm · step = g
+      const A = Hm.map((row, a) => [...row, g[a]]);
+      for (let c = 0; c < k; c++) {
+        let piv = c;
+        for (let r2 = c + 1; r2 < k; r2++) if (Math.abs(A[r2][c]) > Math.abs(A[piv][c])) piv = r2;
+        [A[c], A[piv]] = [A[piv], A[c]];
+        if (!(Math.abs(A[c][c]) > 0)) return w;
+        for (let r2 = 0; r2 < k; r2++) {
+          if (r2 === c) continue;
+          const f = A[r2][c] / A[c][c];
+          for (let b = c; b <= k; b++) A[r2][b] -= f * A[c][b];
+        }
+      }
+      const step = A.map((row, a) => row[k] / row[a]);
+      w = w.map((v, j) => v - step[j]);
+      if (Math.max(...step.map(Math.abs)) < 1e-8) break;
+    }
+    return w;
+  }
+  // 90 天内跌超 thr 的概率：周期层 + 趋势层 → 逻辑回归（与 regime.drawdown_probability 一致）
+  function ddProb(d) {
+    const L = S.hist.layers, h = S.idx.drawdown.h, X = [], dd = [];
+    for (let i = S.e0; i + h <= d; i++) {
+      if (fin(L.C[i]) && fin(L.T[i]) && fin(S.dd90[i])) { X.push([L.C[i], L.T[i]]); dd.push(S.dd90[i]); }
+    }
+    if (X.length < S.idx.prob.min_train || !fin(L.C[d]) || !fin(L.T[d])) return null;
+    return S.idx.drawdown.thresholds.map((thr) => {
+      const ys = dd.map((x) => (x < -thr ? 1 : 0));
+      const w = fitLogitN(X, ys);
+      return { thr, p: 1 / (1 + Math.exp(-(w[0] + w[1] * L.C[d] + w[2] * L.T[d]))), base: mean(ys) };
+    });
+  }
+  function ddLevel(p20) {
+    if (!fin(p20)) return "—";
+    for (const [th, name] of S.idx.drawdown.levels) if (p20 >= th) return name;
+    return "—";
+  }
   function upProb(d, h) {
     const comp = S.hist.layers.composite, xs = [], ys = [];
     for (let i = S.e0; i + h <= d; i++) {
@@ -448,20 +497,23 @@
         const b = (x.backtest || []).find((y) => y.h === h);
         return b ? `${pct(b.up, false)}（全部 ${pct(b.base, false)}）` : "—";
       };
-      return el("tr", {}, el("td", {}, x.name), el("td", { class: "num" }, pct(x.value, false)), el("td", {}, zoneOf(x)),
+      return el("tr", {}, el("td", { class: "nowrap" }, x.name), el("td", { class: "num" }, pct(x.value, false)), el("td", { class: "nowrap" }, zoneOf(x)),
         el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
     });
     const kids = [el("h2", {}, "短线位置 ", el("span", { class: "tag", title: "回测有效，前向验证进行中" }, "试用，未经前向验证")),
       table(["信号", "当前分位", "档位", "回测：该档之后 7 天上涨", "该档之后 14 天上涨"], rows, { numCols: [1, 3, 4] })];
     if (sp.lookback.length) {
       const back = sp.lookback.map((b) => el("tr", {},
-        el("td", {}, `${b.h} 天前（${b.date.slice(5)}）`),
-        ...b.signals.map((x) => el("td", {}, zoneOf(x))),
-        el("td", { class: `num ${signCls(b.ret)}` }, pct(b.ret, true, 1) + (b.on_time ? "" : "（补记）"))));
+        el("td", { class: "nowrap" }, `${b.h} 天前（${b.date.slice(5)}）`),
+        ...b.signals.map((x) => el("td", { class: "nowrap" }, zoneOf(x))),
+        el("td", { class: `num ${signCls(b.ret)}` }, pct(b.ret, true, 1)),
+        el("td", { class: "muted" }, { on_time: "存档", late: "补记，不计分", recomputed: "回算，不计分" }[b.source] || "")));
       kids.push(el("h3", {}, "到期回看"),
-        table(["存档日", ...sp.signals.map((x) => x.name), "之后实际涨跌"], back, { numCols: [sp.signals.length + 1] }));
+        table(["日期", ...sp.signals.map((x) => x.name), "之后实际涨跌", "来源"], back, { numCols: [sp.signals.length + 1] }),
+        sp.lookback.some((b) => b.source === "recomputed")
+          ? el("p", { class: "hint" }, "回算：那天还没有存档，用截至那天的数据重算，与当天实时算的一致，但不计入前向成绩。") : null);
     } else {
-      kids.push(el("p", { class: "muted" }, "7 / 14 天前还没有存档，记录满 7 天后这里会显示当时的档位和之后的实际涨跌。"));
+      kids.push(el("p", { class: "muted" }, "7 / 14 天前的数据不足，无法回看。"));
     }
     kids.push(el("p", { class: "hint" },
       "短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，不是超买）；2022-10 以来效果减半。"
@@ -481,8 +533,9 @@
     const close = rep && fin(rep.close) ? rep.close : H.price[d];
     const st = stateStats(d), dr = drawdownRisk(d), vol = volRanges(d, close);
     const bucket = riskBucket(C);
-    const risk = bucket != null ? dr.rows[bucket] : null;
-    const level = !risk || !fin(risk.gt30) ? "—" : risk.gt30 >= 0.3 ? "高" : risk.gt30 >= 0.1 ? "中" : "低";
+    const ddp = ddProb(d), d20 = ddp ? ddp.find((x) => x.thr === 0.2) : null;
+    const level = ddLevel(d20 ? d20.p : NaN);
+    const ddText = ddp ? ddp.map((x) => `跌超 ${pct(x.thr, false)}：${pct(x.p, false)}（历史平均 ${pct(x.base, false)}）`).join("；") : null;
     const levelColor = { 高: "var(--risk-high)", 中: "var(--risk-mid)", 低: "var(--risk-low)" }[level];
     const v30 = vol.ranges.find((x) => x.days === 30);
     const probs = Object.fromEntries(S.idx.prob.horizons.map((h) => [h, upProb(d, h)]));
@@ -505,8 +558,7 @@
     const stInfo = key ? S.idx.states.find((s) => s.key === key) : null;
     parts.push(el("div", { class: "hero" },
       tile("周期状态", stInfo ? stInfo.name : "数据不足", stInfo ? stInfo.desc : null, { hero: true, swatch: key ? stVar(key) : null }),
-      tile("90 天深跌（>30%）风险", level,
-        risk ? `周期层「${risk.label}」档：历史上跌超 30% 的比例 ${pct(risk.gt30, false)}（全部日子 ${pct(dr.allGt30, false)}）` : null,
+      tile("90 天深跌风险", level, ddText ? `90 天内最大跌幅的概率，${ddText}。由周期层和趋势层估计。` : null,
         { swatch: levelColor || null }),
       tile("30 天波动（1σ）", v30 ? `±${((Math.exp(v30.sigma) - 1) * 100).toFixed(0)}%` : "—",
         v30 ? `${fmtP(v30.lo1)} ～ ${fmtP(v30.hi1)}（${vol.source.startsWith("DVOL") ? "DVOL" : "实现波动"}）` : null),
@@ -627,7 +679,11 @@
       if (lv.length) inside = "30 天 ±1σ 区间内的关键位：" + lv.map((c) => `${fmtP(c.price)}（${c.sources[0]}）`).join("、");
     }
     parts.push(el("div", { class: "grid2" },
-      el("div", { class: "card" }, el("h2", {}, "未来 90 天最大回撤（按周期层分档）"),
+      el("div", { class: "card" }, el("h2", {}, "未来 90 天最大回撤"),
+        ddText ? el("p", {}, `周期层 + 趋势层 → 逻辑回归（只用所选日期已知结果的历史）：${ddText}。`
+          + `深跌风险按跌超 20% 的概率分档：≥ ${pct(S.idx.drawdown.levels[0][0], false)} 高，≥ ${pct(S.idx.drawdown.levels[1][0], false)} 中，其余低。`
+          + `回测技能分：跌超 20% ${pct(S.idx.drawdown.backtest["0.2"].bss, true, 1)}，跌超 30% ${pct(S.idx.drawdown.backtest["0.3"].bss, true, 1)}（不显著）。`) : null,
+        el("h3", {}, "参考：按周期层分档的历史统计（不含趋势层）"),
         table(["周期层分档", "天数", "中位数", "最差 10%", "跌超 20%", "跌超 30%"], drRows, { numCols: [1, 2, 3, 4, 5] }),
         el("p", { class: "hint" }, "只统计所选日期之前、已走完 90 天的日子。")),
       el("div", { class: "card" }, el("h2", {}, "波动区间"),

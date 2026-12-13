@@ -24,6 +24,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from btc_analyze.scoring import prob
+
 C_CHEAP, C_EXPENSIVE = 0.75, -0.75
 T_UP, T_DOWN = 0.5, -0.5
 BAND = 0.2          # 滞后带：退出某一档要回到阈值内这么多
@@ -154,6 +156,62 @@ def drawdown_risk(c: pd.Series, price: pd.Series, h: int = 90) -> pd.DataFrame:
     g = df.groupby("b", observed=True)["dd"]
     return pd.DataFrame({"days": g.size(), "median": g.median(), "p10": g.quantile(0.1),
                          "gt20": g.apply(lambda x: (x < -0.2).mean()), "gt30": g.apply(lambda x: (x < -0.3).mean())})
+
+
+# 90 天深跌概率：周期层 + 趋势层 → 逻辑回归（2026-12-13 起取代"周期层分档的历史频率"作为日报的深跌风险）。
+# 趋势向下时中途深跌明显更多（很低估档例外），周期层分档频率看不到这一点；见回测第 10 节、scripts/drawdown_conflict_experiment.py。
+DD_H = 90
+DD_THRESHOLDS = (0.2, 0.3)
+DD_LEVELS = ((0.4, "高"), (0.2, "中"), (0.0, "低"))   # 按"跌超 20%"的概率分档；全部日子约 33%
+# 回测第 10 节（2019 年起逐日样本外）：bss = Brier 技能分（对基准率），old = 原周期层分档频率的技能分
+DD_BACKTEST = {0.2: {"bss": 0.150, "old": 0.068, "significant": True},
+               0.3: {"bss": 0.087, "old": 0.035, "significant": False}}
+
+
+def dd_level(p20: float | None) -> str:
+    if p20 is None or not np.isfinite(p20):
+        return "—"
+    return next(name for th, name in DD_LEVELS if p20 >= th)
+
+
+def _dd_frame(layers: pd.DataFrame, price: pd.Series, start: pd.Timestamp, h: int) -> tuple[pd.DataFrame, pd.Series]:
+    lay = layers[layers.index >= start].dropna(subset=["C", "T"])
+    return lay, _fwd_max_drawdown(_daily(price), h).reindex(lay.index)
+
+
+def drawdown_probability(layers: pd.DataFrame, price: pd.Series, date: pd.Timestamp, start: pd.Timestamp,
+                         h: int = DD_H, thresholds=DD_THRESHOLDS) -> list[dict]:
+    """日期 date 的"未来 h 天内最大跌幅超过 thr"的概率；只用 date 当天已经知道结果的样本（与网页 app.js 的 ddProb 一致）。"""
+    lay, dd = _dd_frame(layers, price, start, h)
+    m = (lay.index <= date - pd.Timedelta(days=h)) & dd.notna().to_numpy()
+    x_now = layers.loc[date, ["C", "T"]].to_numpy(dtype=float) if date in layers.index else np.full(2, np.nan)
+    out = []
+    for thr in thresholds:
+        row = {"thr": thr, "p": None, "base": None, "n": int(m.sum())}
+        if m.sum() >= prob.MIN_TRAIN and np.isfinite(x_now).all():
+            y = (dd[m] < -thr).to_numpy(dtype=float)
+            w = prob.fit(lay.loc[m, ["C", "T"]].to_numpy(), y)
+            row.update(p=float(1 / (1 + np.exp(-(w[0] + x_now @ w[1:])))), base=float(y.mean()))
+        out.append(row)
+    return out
+
+
+def drawdown_walk_forward(layers: pd.DataFrame, price: pd.Series, thr: float, start: pd.Timestamp,
+                          test_start: pd.Timestamp, h: int = DD_H) -> pd.DataFrame:
+    """逐日样本外：每个测试日只用截至当天已知结果的样本重新拟合。返回 p、base、y（是否跌超 thr）。"""
+    lay, dd = _dd_frame(layers, price, start, h)
+    X, ok = lay[["C", "T"]].to_numpy(), dd.notna().to_numpy()
+    y = (dd < -thr).to_numpy(dtype=float)
+    idx = lay.index
+    cut = idx.searchsorted(idx - pd.Timedelta(days=h), side="right")
+    rows, w = {}, None
+    for i in np.flatnonzero((idx >= test_start) & ok):
+        m = ok[:cut[i]]
+        if m.sum() < prob.MIN_TRAIN:
+            continue
+        w = prob.fit(X[:cut[i]][m], y[:cut[i]][m], w)
+        rows[idx[i]] = (1 / (1 + np.exp(-(w[0] + X[i] @ w[1:]))), y[:cut[i]][m].mean(), y[i])
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["p", "base", "y"])
 
 
 def risk_bucket(c: float) -> str | None:

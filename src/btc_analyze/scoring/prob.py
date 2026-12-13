@@ -35,10 +35,10 @@ BACKTEST = {
 
 
 def fit(x: np.ndarray, up: np.ndarray, w0: np.ndarray | None = None) -> np.ndarray:
-    """逻辑回归 P(up) = 1 / (1 + exp(−(a + b·x)))，牛顿法；返回 [a, b]。"""
+    """逻辑回归 P(up) = 1 / (1 + exp(−(a + b·x)))，牛顿法；返回 [a, b, ...]。x 可以是一列或多列，只收缩斜率。"""
     X = np.column_stack([np.ones(len(x)), x])
-    reg = LAM * len(x) / 365 * np.array([1e-6, 1.0])
-    w = np.zeros(2) if w0 is None else w0.copy()
+    reg = LAM * len(x) / 365 * np.r_[1e-6, np.ones(X.shape[1] - 1)]
+    w = np.zeros(X.shape[1]) if w0 is None else w0.copy()
     for _ in range(50):
         p = 1 / (1 + np.exp(-(X @ w)))
         g = X.T @ (p - up) + reg * w
@@ -99,8 +99,16 @@ def cell_walk_forward(cell: pd.Series, price: pd.Series, h: int, test_start: pd.
     px = price.reindex(pd.date_range(price.index.min(), price.index.max(), freq="D")).ffill()
     cell = cell.dropna()
     fr = np.log(px.shift(-h) / px).reindex(cell.index)
-    ok = fr.notna().to_numpy(dtype=float)
-    up = (fr > 0).to_numpy(dtype=float) * ok
+    return event_cell_walk_forward(cell, (fr > 0).astype(float).where(fr.notna()), h, test_start, m_prior)
+
+
+def event_cell_walk_forward(cell: pd.Series, event: pd.Series, h: int, test_start: pd.Timestamp,
+                            m_prior: float = 2.0) -> pd.Series:
+    """同 cell_walk_forward，事件可以是任意 0/1 序列（NaN = 尚未揭晓），h 天后才揭晓。"""
+    cell = cell.dropna()
+    event = event.reindex(cell.index)
+    ok = event.notna().to_numpy(dtype=float)
+    up = event.fillna(0).to_numpy(dtype=float) * ok
     idx = cell.index
     cut = idx.searchsorted(idx - pd.Timedelta(days=h), side="right") - 1
     n_all, k_all = np.cumsum(ok), np.cumsum(up)

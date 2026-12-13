@@ -414,6 +414,40 @@ def probability_section(lay: pd.DataFrame, price: pd.Series) -> list[str]:
     return md + ["", "逻辑回归的校准（概率分档后，预测均值 vs 实际上涨比例）：", "", "| 期限 | 分档 | 全部 |", "|---|---|---|"] + calib
 
 
+def drawdown_prob_section(lay: pd.DataFrame, price: pd.Series) -> list[str]:
+    """深跌概率的逐日样本外检验：周期层分档频率（原日报口径）vs 周期层 + 趋势层逻辑回归（2026-12-13 起采用）。"""
+    lay = lay[lay.index >= EVAL_START].dropna(subset=["C", "T", "composite"])
+    dd = regime._fwd_max_drawdown(regime._daily(price), regime.DD_H).reindex(lay.index)
+    bucket = pd.cut(lay["C"], regime.RISK_BINS, labels=regime.RISK_LABELS).astype(str)
+    md = ["### 深跌概率：逐日样本外", "",
+          f"{PROB_TEST_START:%Y} 年起每天只用已走完 {regime.DD_H} 天的历史重新估计\"未来 {regime.DD_H} 天内最大跌幅超过 20% / 30%\"的概率，"
+          "与第 12 节同样用 Brier 技能分（对基准率）和块自助区间评价。分档频率向基准收缩（有效样本 = 天数 / 90，先验 2 个独立窗口）。"
+          "方案是从 6 个事先定好的方案里选的（`scripts/drawdown_conflict_experiment.py`），有选择偏差。", "",
+          "| 事件 | 方法 | Brier | 技能分 | 与基准之差 90% 区间 | 2019–2022 | 2023 至今 |", "|---|---|---|---|---|---|---|"]
+    calib = []
+    for thr in regime.DD_THRESHOLDS:
+        wf = regime.drawdown_walk_forward(lay, price, thr, EVAL_START, PROB_TEST_START)
+        ev = (dd < -thr).astype(float).where(dd.notna())
+        y, base = wf["y"], wf["base"]
+        preds = {"历史基准率": base,
+                 "周期层 5 档的历史频率（原）": prob.event_cell_walk_forward(bucket, ev, regime.DD_H, PROB_TEST_START).reindex(wf.index),
+                 "**逻辑回归：周期层 + 趋势层（采用）**": wf["p"]}
+        b0 = (base - y) ** 2
+        seg = wf.index < pd.Timestamp("2023-01-01")
+        for name, q in preds.items():
+            bs = (q - y) ** 2
+            ss = lambda m: 1 - bs[m].mean() / b0[m].mean()  # noqa: E731
+            ci = "—" if name == "历史基准率" else "[{:+.4f}, {:+.4f}]".format(*_block_mean_ci((bs - b0).to_numpy(), regime.DD_H))
+            md.append(f"| 跌超 {thr:.0%}（实际 {y.mean():.0%}） | {name} | {bs.mean():.4f} | {_f(ss(np.ones(len(bs), bool)), True)} | {ci} | "
+                      f"{_f(ss(seg), True)} | {_f(ss(~seg), True)} |")
+        g = wf.groupby(pd.cut(wf["p"], [0, .05, .1, .2, .3, .5, 1]), observed=True)
+        calib.append(f"| 跌超 {thr:.0%} | " + "；".join(f"{iv.left:.0%}～{iv.right:.0%}：{len(x)} 天（{len(regime.episodes(x.index))} 段），"
+                                                     f"预测 {x['p'].mean():.0%} / 实际 {x['y'].mean():.0%}" for iv, x in g) + " |")
+    return md + ["", "逻辑回归的校准：", "", "| 事件 | 分档 |", "|---|---|"] + calib + ["",
+                 "结论：趋势向下时中途深跌明显更常见（很低估档例外），周期层分档看不到这一点。跌超 20% 的概率明显好于基准且两段都为正，"
+                 "日报的深跌风险改用它；跌超 30% 只略好于基准、2023 年以后几乎没有优势，只作参考。", ""]
+
+
 # ---------------- 13. 短期大波动与挤仓信号 ----------------
 SHORT_TEST = pd.Timestamp("2022-04-01")
 SHORT_MODELS = {
@@ -581,6 +615,7 @@ def run(store: Store) -> BacktestResult:
     dd = regime._fwd_max_drawdown(regime._daily(price), 90).reindex(lay_cfg.index)
     md += ["", f"周期层与未来 90 天最大回撤的秩相关：{_f(rank_ic(lay_cfg['C'][lay_cfg.index >= EVAL_START], dd[dd.index >= EVAL_START]))}"
            "（正数 = 越低估，之后回撤越浅）。", ""]
+    md += drawdown_prob_section(lay_cfg, price)
 
     md += ["## 11. 波动区间校准", "", "理想情况：±1σ 内约 68%，±2σ 内约 95%。", "",
            "| 波动来源 | 期限 | ±1σ 内 | ±2σ 内 | 样本天数 |", "|---|---|---|---|---|"]

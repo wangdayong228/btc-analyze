@@ -86,6 +86,8 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
                        "t_down": regime.T_DOWN, "band": regime.BAND, "confirm_days": regime.CONFIRM_DAYS,
                        "min_episodes": regime.MIN_EPISODES},
         "risk_bins": regime.RISK_BINS[1:-1], "risk_labels": regime.RISK_LABELS,
+        "drawdown": {"h": regime.DD_H, "thresholds": list(regime.DD_THRESHOLDS), "levels": [list(x) for x in regime.DD_LEVELS],
+                     "backtest": {str(k): v for k, v in regime.DD_BACKTEST.items()}},
         "conclusions": [[(-1e9 if not math.isfinite(th) else th), name] for th, name in CONCLUSIONS],
         "layers": [{"key": k, "name": v, "weight": lw.get(k)} for k, v in LAYERS.items()],
         "components": [{"key": c.key, "layer": c.layer, "label": c.label, "weight": float(cw.get(c.key, c.weight)),
