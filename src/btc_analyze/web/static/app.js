@@ -487,6 +487,11 @@
     return el("div", { class: "table-wrap" }, t);
   }
 
+  // 各档阈值与偏向，与 scoring/shortpos.py 的 CUTS、TONE 一致
+  const SHORTPOS_HOW = {
+    mom: "≥ 67% ▲强（偏多）；33%～67% 中、< 33% 弱，都无明显倾向",
+    crowd: "≥ 67% ▼拥挤（偏空）；< 33% ▲不拥挤（偏多）；中间为中性",
+  };
   // 短线位置（试用）：当天两个信号的档位 + 7 / 14 天前存档档位的到期回看（数据来自存档日报 view.shortpos）
   function shortposCard(sp) {
     const zoneOf = (x) => (x.tone == null ? el("span", { class: "muted" }, "—")
@@ -498,10 +503,10 @@
         return b ? `${pct(b.up, false)}（全部 ${pct(b.base, false)}）` : "—";
       };
       return el("tr", {}, el("td", { class: "nowrap" }, x.name), el("td", { class: "num" }, pct(x.value, false)), el("td", { class: "nowrap" }, zoneOf(x)),
-        el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
+        el("td", { class: "muted" }, SHORTPOS_HOW[x.key] || ""), el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
     });
     const kids = [el("h2", {}, "短线位置 ", el("span", { class: "tag", title: "回测有效，前向验证进行中" }, "试用，未经前向验证")),
-      table(["信号", "当前分位", "档位", "回测：该档之后 7 天上涨", "该档之后 14 天上涨"], rows, { numCols: [1, 3, 4] })];
+      table(["信号", "当前分位", "档位", "怎么看", "回测：该档之后 7 天上涨", "该档之后 14 天上涨"], rows, { numCols: [1, 4, 5] })];
     if (sp.lookback.length) {
       const back = sp.lookback.map((b) => el("tr", {},
         el("td", { class: "nowrap" }, `${b.h} 天前（${b.date.slice(5)}）`),
