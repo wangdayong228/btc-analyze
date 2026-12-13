@@ -5,6 +5,12 @@ P5 之后的结论：方向预测只在长期限上有效（综合分 IC：7 天
 
 1. 周期状态：周期层（估值）× 趋势层 → 7 种状态，附历史上同一状态之后 90 / 180 / 365 天的表现；
    阈值事先取整（周期层 ±0.75 ≈ 历史上下各 10%，趋势层 ±0.5），不按结果挑选。
+   状态名只描述"估值 × 趋势"本身（如"中性·趋势向上"），不暗示处在减半周期的哪个阶段。
+   为了不在阈值附近来回跳，加了缓冲（2026-12-13，回测比较了事先定好的几种方案）：
+   - 滞后带：越过阈值才进入某一档，回到阈值内 BAND（0.2）以上才退出（如周期层 ≥ 0.75 进入低估，< 0.55 才退出）；
+   - 确认期：新状态连续 CONFIRM_DAYS（3）天成立才切换。
+   2015-07 至今：每年切换 24 次 → 8.5 次，不足 7 天的状态段 59% → 16%，状态对之后 90 / 180 / 365 天收益的区分度不降。
+   缓冲只用当天及之前的数据，代价是切换平均晚几天。
 2. 回撤风险：按周期层分 5 档，给出历史上同档之后 90 天最大回撤的中位数和"跌超 30%"的比例。
 3. 波动区间：DVOL（30 天隐含波动）换算 7 / 30 天的 ±1σ、±2σ 价格区间，并给出历史上实际落在区间内的比例
    （DVOL 30 天：±1σ 内 72%，±2σ 内 92%，校准良好）；没有 DVOL 时用 90 天实现波动（偏窄）。
@@ -20,36 +26,67 @@ import pandas as pd
 
 C_CHEAP, C_EXPENSIVE = 0.75, -0.75
 T_UP, T_DOWN = 0.5, -0.5
+BAND = 0.2          # 滞后带：退出某一档要回到阈值内这么多
+CONFIRM_DAYS = 3    # 新状态连续成立这么多天才切换
 MIN_EPISODES = 3
 
 STATES = {
-    "bottom": ("熊市底部区域", "估值低估，趋势仍向下"),
-    "recovery": ("底部复苏", "估值低估，趋势已企稳或转好"),
-    "bull_mid": ("牛市中段", "估值中性，趋势向上"),
-    "range": ("震荡过渡", "估值中性，趋势不明"),
-    "downtrend": ("下跌趋势", "估值中性，趋势向下"),
-    "bull_late": ("牛市后期", "估值偏贵，趋势仍向上"),
-    "topping": ("见顶回落风险", "估值偏贵，趋势转弱"),
+    "bottom": ("低估·趋势向下", "估值低估，趋势仍向下"),
+    "recovery": ("低估·趋势企稳", "估值低估，趋势已企稳或转好"),
+    "bull_mid": ("中性·趋势向上", "估值中性，趋势向上"),
+    "range": ("中性·趋势不明", "估值中性，趋势不明"),
+    "downtrend": ("中性·趋势向下", "估值中性，趋势向下"),
+    "bull_late": ("偏贵·趋势向上", "估值偏贵，趋势仍向上"),
+    "topping": ("偏贵·趋势转弱", "估值偏贵，趋势转弱"),
 }
 STATE_ORDER = list(STATES)
+# (周期层档位, 趋势层档位) → 状态；周期层 +1 = 低估，-1 = 偏贵；趋势层 +1 = 向上，-1 = 向下
+ZONE_STATE = {(1, -1): "bottom", (1, 0): "recovery", (1, 1): "recovery",
+              (0, 1): "bull_mid", (0, 0): "range", (0, -1): "downtrend",
+              (-1, 1): "bull_late", (-1, 0): "topping", (-1, -1): "topping"}
 
 
-def classify(c: float, t: float) -> str | None:
-    if not (np.isfinite(c) and np.isfinite(t)):
-        return None
-    if c >= C_CHEAP:
-        return "bottom" if t <= T_DOWN else "recovery"
-    if c <= C_EXPENSIVE:
-        return "bull_late" if t >= T_UP else "topping"
-    if t >= T_UP:
-        return "bull_mid"
-    if t <= T_DOWN:
-        return "downtrend"
-    return "range"
+def _zone(v: float, lo: float, hi: float) -> int:
+    return 1 if v >= hi else (-1 if v <= lo else 0)
+
+
+def _step_zone(z: int, v: float, lo: float, hi: float) -> int:
+    """滞后带：已在某一档时，回到阈值内 BAND 以上才退出；直接越过另一侧阈值则直接换档。"""
+    if z == 1 and v < hi - BAND:
+        z = 0
+    elif z == -1 and v > lo + BAND:
+        z = 0
+    return _zone(v, lo, hi) if z == 0 or _zone(v, lo, hi) == -z else z
+
+
+def state_frame(layers: pd.DataFrame) -> pd.DataFrame:
+    """逐日状态（带滞后带和确认期，与网页 app.js 的 stateSeries 一致）。
+    列：zc / zt = 两层当前档位，raw = 按档位的状态，state = 确认后的状态，pending = raw 已连续不同于 state 的天数。
+    分数缺失的日子状态为 None，之后重新开始。"""
+    zc = zt = 0
+    cur, cand, cnt = None, None, 0
+    rows = []
+    for c, t in zip(layers["C"].to_numpy(dtype=float), layers["T"].to_numpy(dtype=float)):
+        if not (np.isfinite(c) and np.isfinite(t)):
+            zc = zt = 0
+            cur, cand, cnt = None, None, 0
+            rows.append((np.nan, np.nan, None, None, 0))
+            continue
+        zc, zt = _step_zone(zc, c, C_EXPENSIVE, C_CHEAP), _step_zone(zt, t, T_DOWN, T_UP)
+        raw = ZONE_STATE[(zc, zt)]
+        if cur is None or raw == cur:
+            cur, cand, cnt = raw, None, 0
+        else:
+            cnt = cnt + 1 if raw == cand else 1
+            cand = raw
+            if cnt >= CONFIRM_DAYS:
+                cur, cand, cnt = raw, None, 0
+        rows.append((zc, zt, raw, cur, cnt))
+    return pd.DataFrame(rows, index=layers.index, columns=["zc", "zt", "raw", "state", "pending"])
 
 
 def state_series(layers: pd.DataFrame) -> pd.Series:
-    return pd.Series([classify(c, t) for c, t in zip(layers["C"], layers["T"])], index=layers.index)
+    return state_frame(layers)["state"]
 
 
 def episodes(idx: pd.DatetimeIndex, gap_days: int = 60) -> list[tuple[pd.Timestamp, pd.Timestamp]]:

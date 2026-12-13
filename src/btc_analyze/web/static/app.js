@@ -50,14 +50,34 @@
   const stVar = (k) => `var(--st-${k})`;
 
   // ---------- 规则（与 scoring/regime.py 一致） ----------
-  function classify(c, t) {
-    const th = S.idx.thresholds;
-    if (!fin(c) || !fin(t)) return null;
-    if (c >= th.c_cheap) return t <= th.t_down ? "bottom" : "recovery";
-    if (c <= th.c_expensive) return t >= th.t_up ? "bull_late" : "topping";
-    if (t >= th.t_up) return "bull_mid";
-    if (t <= th.t_down) return "downtrend";
-    return "range";
+  const ZONE_STATE = { "1,-1": "bottom", "1,0": "recovery", "1,1": "recovery", "0,1": "bull_mid", "0,0": "range",
+                       "0,-1": "downtrend", "-1,1": "bull_late", "-1,0": "topping", "-1,-1": "topping" };
+  const zoneOf = (v, lo, hi) => (v >= hi ? 1 : v <= lo ? -1 : 0);
+  function stepZone(z, v, lo, hi, band) { // 滞后带：回到阈值内 band 以上才退出
+    if (z === 1 && v < hi - band) z = 0;
+    else if (z === -1 && v > lo + band) z = 0;
+    const n = zoneOf(v, lo, hi);
+    return z === 0 || n === -z ? n : z;
+  }
+  function stateSeries(C, T) { // 与 regime.state_frame 一致：滞后带 + 连续 confirm_days 天确认
+    const th = S.idx.thresholds, n = C.length;
+    const out = { state: new Array(n).fill(null), raw: new Array(n).fill(null), zc: new Array(n).fill(0),
+                  zt: new Array(n).fill(0), pending: new Array(n).fill(0) };
+    let zc = 0, zt = 0, cur = null, cand = null, cnt = 0;
+    for (let i = 0; i < n; i++) {
+      if (!fin(C[i]) || !fin(T[i])) { zc = zt = 0; cur = cand = null; cnt = 0; continue; }
+      zc = stepZone(zc, C[i], th.c_expensive, th.c_cheap, th.band);
+      zt = stepZone(zt, T[i], th.t_down, th.t_up, th.band);
+      const raw = ZONE_STATE[`${zc},${zt}`];
+      if (cur === null || raw === cur) { cur = raw; cand = null; cnt = 0; }
+      else {
+        cnt = raw === cand ? cnt + 1 : 1;
+        cand = raw;
+        if (cnt >= th.confirm_days) { cur = raw; cand = null; cnt = 0; }
+      }
+      out.state[i] = cur; out.raw[i] = raw; out.zc[i] = zc; out.zt[i] = zt; out.pending[i] = cnt;
+    }
+    return out;
   }
   function riskBucket(c) { // pd.cut：右闭区间
     if (!fin(c)) return null;
@@ -154,7 +174,8 @@
     S.t0 = Date.parse(H.start + "T00:00:00Z");
     S.e0 = Math.max(0, didx(S.idx.eval_start));
     const C = H.layers.C, T = H.layers.T;
-    S.state = Array.from({ length: n }, (_, i) => classify(C[i], T[i]));
+    S.sf = stateSeries(C, T);
+    S.state = S.sf.state;
     const lp = H.price.map((p) => (fin(p) && p > 0 ? Math.log(p) : NaN));
     S.lp = lp;
     S.fwd = {};
@@ -245,14 +266,19 @@
     return out;
   }
   function stateName(k) { return k ? S.idx.states.find((s) => s.key === k).name : "—"; }
-  function transitions(c, t) {
-    const th = S.idx.thresholds, nm = (k) => stateName(k), out = [];
-    if (c >= th.c_cheap) out.push(`周期层降到 ${th.c_cheap} 以下（价格回升或估值指标回到中性）→ ${nm(classify(0, t))}`);
-    else if (c <= th.c_expensive) out.push(`周期层回到 ${th.c_expensive} 以上 → ${nm(classify(0, t))}`);
-    else out.push(`周期层升到 ${th.c_cheap} 以上 → ${nm(classify(1, t))}；降到 ${th.c_expensive} 以下 → ${nm(classify(-1, t))}`);
-    if (t <= th.t_down) out.push(`趋势层回到 ${th.t_down} 以上（如收复 200 日均线、道氏结构转为震荡或上升）→ ${nm(classify(c, 0))}`);
-    else if (t >= th.t_up) out.push(`趋势层跌破 ${th.t_up} → ${nm(classify(c, 0))}`);
-    else out.push(`趋势层升到 ${th.t_up} 以上 → ${nm(classify(c, 1))}；降到 ${th.t_down} 以下 → ${nm(classify(c, -1))}`);
+  function transitions(d) { // 与 report._transitions 一致
+    const th = S.idx.thresholds, b = th.band, zc = S.sf.zc[d], zt = S.sf.zt[d], out = [];
+    const nm = (a, t) => stateName(ZONE_STATE[`${a},${t}`]);
+    const f = (x, k) => (+x.toFixed(k)).toFixed(k);
+    if (zc === 1) out.push(`周期层降到 ${f(th.c_cheap - b, 2)} 以下（价格回升或估值指标回到中性）→ ${nm(0, zt)}`);
+    else if (zc === -1) out.push(`周期层回到 ${f(th.c_expensive + b, 2)} 以上 → ${nm(0, zt)}`);
+    else out.push(`周期层升到 ${th.c_cheap} 以上 → ${nm(1, zt)}；降到 ${th.c_expensive} 以下 → ${nm(-1, zt)}`);
+    if (zt === -1) out.push(`趋势层回到 ${f(th.t_down + b, 1)} 以上（如收复 200 日均线、道氏结构转为震荡或上升）→ ${nm(zc, 0)}`);
+    else if (zt === 1) out.push(`趋势层跌破 ${f(th.t_up - b, 1)} → ${nm(zc, 0)}`);
+    else out.push(`趋势层升到 ${th.t_up} 以上 → ${nm(zc, 1)}；降到 ${th.t_down} 以下 → ${nm(zc, -1)}`);
+    out.push(`新状态要连续 ${th.confirm_days} 天成立才会切换。`);
+    if (S.sf.raw[d] !== S.sf.state[d])
+      out.push(`按今天的档位已是「${stateName(S.sf.raw[d])}」（连续 ${S.sf.pending[d]} 天），再持续 ${th.confirm_days - S.sf.pending[d]} 天就会切换。`);
     return out;
   }
 
@@ -418,10 +444,10 @@
     });
     parts.push(el("div", { class: "card" }, el("h2", {}, "周期状态"),
       el("p", {}, `周期层 `, el("strong", {}, sc(C)), `（≥ ${th.c_cheap} 低估，≤ ${th.c_expensive} 偏贵）× 趋势层 `, el("strong", {}, sc(T)),
-        `（≥ ${th.t_up} 向上，≤ ${th.t_down} 向下）。`,
+        `（≥ ${th.t_up} 向上，≤ ${th.t_down} 向下）。进入某一档后，要回到阈值内 ${th.band} 以上才退出，新状态连续 ${th.confirm_days} 天成立才切换。`,
         since ? `当前状态自 ${dstr(since.since)} 起已持续 ${d - since.since + 1} 天，之前是「${stateName(since.prev)}」。` : ""),
       key ? el("h3", {}, "状态如何变化") : null,
-      key ? el("ul", { class: "bul" }, transitions(C, T).map((x) => el("li", {}, x))) : null,
+      key ? el("ul", { class: "bul" }, transitions(d).map((x) => el("li", {}, x))) : null,
       el("h3", {}, "各状态在此之前的历史表现（2015-07 起）"),
       table(["状态", "段数", "180 天上涨", "180 天均值", "365 天上涨", "365 天均值", "365 天段数", "90 天内跌超 30%"], stRows, { numCols: [1, 2, 3, 4, 5, 6, 7] }),
       el("p", { class: "hint" }, "段数：相隔 60 天以上算新的一段，同一段里的日子高度相关，段数才接近独立样本数。")));

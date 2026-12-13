@@ -556,10 +556,12 @@ def run(store: Store) -> BacktestResult:
     md += ["", f"用全部数据会剔除：{'、'.join(drop_now) or '无'}（`backtest --write-weights` 写入 weights.json）。",
            f"当前 weights.json 中不计分的子项：{'、'.join(BY_KEY[k].label for k, v in cw_cfg.items() if v == 0) or '无'}。", ""]
 
-    states = regime.state_series(lay_cfg[lay_cfg.index >= EVAL_START])
+    states = regime.state_series(lay_cfg)
+    states = states[states.index >= EVAL_START]
     st = regime.state_stats(states, price)
     md += ["## 9. 周期状态（当前权重）", "",
            f"周期层 ≥ {regime.C_CHEAP} 为低估、≤ {regime.C_EXPENSIVE} 为偏贵；趋势层 ≥ {regime.T_UP} 向上、≤ {regime.T_DOWN} 向下。"
+           f"带缓冲：进入某一档后要回到阈值内 {regime.BAND} 以上才退出，新状态连续 {regime.CONFIRM_DAYS} 天成立才切换（每年切换约 24 次 → 8.5 次，区分度不降）。"
            "段数 = 相隔 60 天以上算新的一段，同一段里的日子高度相关，段数才接近独立样本数。", "",
            "| 状态 | 天数 | 段数 | 90 天上涨 | 90 天均值 | 180 天上涨 | 180 天均值 | 365 天上涨 | 365 天均值（段数） | 90 天最大回撤中位 | 90 天内跌超 30% |",
            "|---|---|---|---|---|---|---|---|---|---|---|"]

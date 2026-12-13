@@ -138,12 +138,13 @@ def _review(store: Store, r: ScoreResult, close: float) -> list[str]:
         out.append("- 还没有往期报告存档；下面用历史分数（只用当时数据计算）回看。")
     price = r.indicators["price"]
     rows = ["| 回看 | 当时周期状态 | 当时综合分 | 当时短期倾向 | 此后涨跌 |", "|---|---|---|---|---|"]
+    states = regime.state_series(r.layers)
     for days in (1, 7, 30, 90, 180, 365):
         d0 = r.date - pd.Timedelta(days=days)
         if d0 in r.layers.index and d0 in price.index:
             s0 = r.layers.at[d0, "composite"]
             chg = (price.loc[r.date] / price.loc[d0] - 1) * 100
-            k0 = regime.classify(r.layers.at[d0, "C"], r.layers.at[d0, "T"])
+            k0 = states.get(d0)
             rows.append(f"| {days} 天前（{d0:%m-%d}） | {regime.STATES[k0][0] if k0 else '—'} | {_sc(s0)} | {conclusion(s0)} | {chg:+.1f}% |")
     return out + [""] + rows
 
@@ -171,26 +172,32 @@ def _track_record(r: ScoreResult) -> list[str]:
 def _states(r: ScoreResult) -> tuple[pd.Series, pd.DataFrame]:
     from btc_analyze.backtest import EVAL_START
 
-    lay = r.layers[r.layers.index >= EVAL_START]
-    states = regime.state_series(lay)
+    states = regime.state_series(r.layers)  # 缓冲有记忆，从头算再截取
+    states = states[states.index >= EVAL_START]
     return states, regime.state_stats(states.iloc[:-1], r.indicators["price"])
 
 
-def _transitions(c: float, t: float) -> list[str]:
-    name = lambda k: regime.STATES[k][0]  # noqa: E731
+def _transitions(z: pd.Series) -> list[str]:
+    """当前档位下，两层分数到哪里会换状态（带滞后带；与网页 app.js 的 transitions 一致）。"""
+    name = lambda zc, zt: regime.STATES[regime.ZONE_STATE[(zc, zt)]][0]  # noqa: E731
+    zc, zt, b = int(z["zc"]), int(z["zt"]), regime.BAND
     out = []
-    if c >= regime.C_CHEAP:
-        out.append(f"周期层降到 {regime.C_CHEAP} 以下（价格回升或估值指标回到中性）→ {name(regime.classify(0, t))}")
-    elif c <= regime.C_EXPENSIVE:
-        out.append(f"周期层回到 {regime.C_EXPENSIVE} 以上 → {name(regime.classify(0, t))}")
+    if zc == 1:
+        out.append(f"周期层降到 {regime.C_CHEAP - b:.2f} 以下（价格回升或估值指标回到中性）→ {name(0, zt)}")
+    elif zc == -1:
+        out.append(f"周期层回到 {regime.C_EXPENSIVE + b:.2f} 以上 → {name(0, zt)}")
     else:
-        out.append(f"周期层升到 {regime.C_CHEAP} 以上 → {name(regime.classify(1, t))}；降到 {regime.C_EXPENSIVE} 以下 → {name(regime.classify(-1, t))}")
-    if t <= regime.T_DOWN:
-        out.append(f"趋势层回到 {regime.T_DOWN} 以上（如收复 200 日均线、道氏结构转为震荡或上升）→ {name(regime.classify(c, 0))}")
-    elif t >= regime.T_UP:
-        out.append(f"趋势层跌破 {regime.T_UP} → {name(regime.classify(c, 0))}")
+        out.append(f"周期层升到 {regime.C_CHEAP} 以上 → {name(1, zt)}；降到 {regime.C_EXPENSIVE} 以下 → {name(-1, zt)}")
+    if zt == -1:
+        out.append(f"趋势层回到 {regime.T_DOWN + b:.1f} 以上（如收复 200 日均线、道氏结构转为震荡或上升）→ {name(zc, 0)}")
+    elif zt == 1:
+        out.append(f"趋势层跌破 {regime.T_UP - b:.1f} → {name(zc, 0)}")
     else:
-        out.append(f"趋势层升到 {regime.T_UP} 以上 → {name(regime.classify(c, 1))}；降到 {regime.T_DOWN} 以下 → {name(regime.classify(c, -1))}")
+        out.append(f"趋势层升到 {regime.T_UP} 以上 → {name(zc, 1)}；降到 {regime.T_DOWN} 以下 → {name(zc, -1)}")
+    out.append(f"新状态要连续 {regime.CONFIRM_DAYS} 天成立才会切换。")
+    if z["raw"] != z["state"]:
+        out.append(f"按今天的档位已是「{regime.STATES[z['raw']][0]}」（连续 {int(z['pending'])} 天），"
+                   f"再持续 {regime.CONFIRM_DAYS - int(z['pending'])} 天就会切换。")
     return out
 
 
@@ -236,13 +243,14 @@ def _cycle_section(r: ScoreResult, states: pd.Series, st: pd.DataFrame) -> list[
     key = states.iloc[-1]
     md = ["## 周期状态", "",
           f"周期层 **{row['C']:+.2f}**（≥ {regime.C_CHEAP} 低估，≤ {regime.C_EXPENSIVE} 偏贵）× 趋势层 **{row['T']:+.2f}**"
-          f"（≥ {regime.T_UP} 向上，≤ {regime.T_DOWN} 向下）。"]
+          f"（≥ {regime.T_UP} 向上，≤ {regime.T_DOWN} 向下）。进入某一档后，要回到阈值内 {regime.BAND} 以上才退出，"
+          f"新状态连续 {regime.CONFIRM_DAYS} 天成立才切换，避免在阈值附近来回跳。"]
     prev = states.iloc[:-1][states.iloc[:-1] != key]
     if len(prev):
         since = states.index[states.index > prev.index[-1]][0]
         md.append(f"当前状态自 {since:%Y-%m-%d} 起已持续 {(r.date - since).days + 1} 天，之前是「{regime.STATES[prev.iloc[-1]][0]}」。"
                   if prev.iloc[-1] else "")
-    md += ["", "状态如何变化："] + [f"- {x}" for x in _transitions(row["C"], row["T"])]
+    md += ["", "状态如何变化："] + [f"- {x}" for x in _transitions(regime.state_frame(r.layers).loc[r.date])]
     md += ["", "各状态的历史表现（2015-07 起；只用当时数据判定状态）：", "",
            "| | 状态 | 段数 | 180 天上涨 | 180 天均值 | 365 天上涨 | 365 天均值 | 90 天内跌超 30% |", "|---|---|---|---|---|---|---|---|"]
     for k in [*regime.STATE_ORDER, "all"]:
