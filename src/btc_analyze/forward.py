@@ -8,6 +8,9 @@
 - 打分用 Brier 分数，和"永远报历史基准率"比较（技能分 = 1 − 模型 / 基准）。相邻日子的预测高度重叠，
   有效样本约为 已到期天数 / h，少于 MIN_EFF 段时只展示、不下结论。
 
+影子预测（shadow_forecasts 表）：回测里证据不够硬的短期信号（scoring/shortmove.py），同样每天存档、到期打分，
+但日报只展示到期成绩、不展示当天概率（网页不显示）。事先定好的转正规则：7 天"跌超 10%"已到期至少 SHADOW_DECIDE_DAYS 天后，
+"DVOL + 多空人数比"的 Brier 比"只用 DVOL"低、且差值的 90% 区间不含 0，才考虑在日报里展示。
 """
 
 from __future__ import annotations
@@ -20,13 +23,14 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze import config
-from btc_analyze.scoring import prob
+from btc_analyze.scoring import prob, shortmove
 from btc_analyze.storage import Store, utcnow
 
 log = logging.getLogger(__name__)
 
 ON_TIME_HOURS = 48
 MIN_EFF = 5  # 有效样本（已到期天数 / h）少于这个数时只作观察
+SHADOW_DECIDE_DAYS = 180  # 影子预测：7 天期限已到期这么多天（约 26 段）后按转正规则判断
 
 
 def _on_time(date: pd.Timestamp, now: datetime) -> tuple[bool, float]:
@@ -159,4 +163,94 @@ def section(ev: dict) -> list[str]:
     md.append(f"- 技能分 > 0 表示比\"永远报历史基准\"准。相邻日子的预测高度重叠，有效样本约为 已到期天数 ÷ 期限，"
               f"少于 {MIN_EFF} 段时只作观察，不能说明好坏。")
     md.append("")
+    return md
+
+
+# ---------------- 影子预测 ----------------
+def record_shadow(store: Store, date: pd.Timestamp, probs: list[dict], now: datetime | None = None) -> int:
+    """存档 date 这天的影子预测（shortmove.shadow_probs 的输出）；已有记录的组合保持不变。"""
+    now = now or utcnow()
+    on_time, _ = _on_time(date, now)
+    ver = code_version()
+    n = 0
+    for x in probs:
+        key = [date.date(), int(x["h"]), x["event"], x["model"]]
+        if store._scalar("SELECT count(*) FROM shadow_forecasts WHERE data_date=? AND h=? AND event=? AND model=?", key):
+            continue
+        store._all("INSERT INTO shadow_forecasts (data_date, h, event, model, p, base, code_version, made_at, on_time) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                   key + [float(x["p"]), float(x["base"]), ver, now, on_time])
+        n += 1
+    return n
+
+
+def _diff_ci(x: np.ndarray, block: int, reps: int = 1000, seed: int = 0) -> tuple[float, float]:
+    """重叠样本的块自助法 90% 区间（与回测 _block_mean_ci 相同）。"""
+    rng, n = np.random.default_rng(seed), len(x)
+    if n < 2 * block:
+        return (np.nan, np.nan)
+    starts = np.arange(n - block + 1)
+    m = [x[np.concatenate([np.arange(s, s + block) for s in rng.choice(starts, n // block + 1)])[:n]].mean() for _ in range(reps)]
+    return tuple(np.percentile(m, [5, 95]))
+
+
+def evaluate_shadow(store: Store, ohlc: pd.DataFrame, as_of: pd.Timestamp) -> dict:
+    """影子预测截至 as_of 的成绩：每个 期限 × 事件，比较两个模型（只用两者都有、按时的日子）。"""
+    df = store.con.execute("SELECT * FROM shadow_forecasts ORDER BY data_date").df()
+    out: dict = {"first": None, "rows": []}
+    if df.empty:
+        return out
+    df["data_date"] = pd.to_datetime(df["data_date"])
+    df = df[df["data_date"] <= as_of]
+    if df.empty:
+        return out
+    out["first"] = df["data_date"].min()
+    k = ohlc.loc[:as_of]
+    for h in shortmove.SHADOW_H:
+        T = shortmove.targets(k["close"], k["high"], k["low"], h)
+        for ev in shortmove.SHADOW_EVENTS:
+            g = df[(df["h"] == h) & (df["event"] == ev) & df["on_time"]]
+            w = g.pivot_table(index="data_date", columns="model", values="p")
+            base = g[g["model"] == "dvol"].set_index("data_date")["base"]
+            row = {"h": h, "event": ev, "recorded": int(len(w)), "resolved": 0, "eff": 0.0,
+                   "backtest": shortmove.BACKTEST.get((h, ev), {})}
+            if set(shortmove.SHADOW_MODELS) <= set(w.columns):
+                w = w.dropna().join(base.rename("base")).join(T[ev].rename("y")).dropna()
+                row |= {"resolved": int(len(w)), "eff": len(w) / h}
+                if len(w):
+                    y, b0 = w["y"], (w["base"] - w["y"]) ** 2
+                    bs = {m: (w[m] - y) ** 2 for m in shortmove.SHADOW_MODELS}
+                    bb = b0.mean()
+                    row |= {"rate": float(y.mean()),
+                            "bss": {m: (1 - v.mean() / bb) if bb > 0 else None for m, v in bs.items()},
+                            "diff": float((bs["dvol_ls"] - bs["dvol"]).mean()),
+                            "ci": _diff_ci((bs["dvol_ls"] - bs["dvol"]).to_numpy(), h)}
+            out["rows"].append(row)
+    return out
+
+
+def shadow_section(ev: dict) -> list[str]:
+    """第 9 节里的影子预测成绩（不展示当天概率）。"""
+    md = ["### 影子预测（只记录、不展示）",
+          f"- 回测里证据不够硬的短期信号：未来 7 / 14 天最低价跌超 {shortmove.MOVE:.0%}、或涨跌超 {shortmove.MOVE:.0%} 的概率，"
+          "比较\"只用 DVOL\"和\"DVOL + 全市场多空人数比\"。每天存档，到期打分；当天的概率不展示。"]
+    if not ev["first"]:
+        return md + ["- 还没有记录。", ""]
+    md.append(f"- 转正规则（事先定好）：7 天\"跌超 10%\"已到期满 {SHADOW_DECIDE_DAYS} 天后，若加多空比的 Brier 更低、"
+              "且差值的 90% 区间不含 0，再考虑在日报里展示。")
+    rows = []
+    for x in ev["rows"]:
+        bt = x["backtest"]
+        bt_txt = " / ".join("—" if bt.get(m) is None else f"{bt[m]:+.1%}" for m in shortmove.SHADOW_MODELS)
+        name = f"{x['h']} 天 {shortmove.EVENT_NAMES[x['event']]}"
+        if not x["resolved"]:
+            rows.append(f"| {name} | {x['recorded']} | 0 | — | — | — | {bt_txt} |")
+            continue
+        bss = " / ".join("—" if v is None else f"{v:+.1%}" for v in x["bss"].values())
+        lo, hi = x["ci"]
+        ci = "样本太少" if not np.isfinite(lo) else f"[{lo:+.4f}, {hi:+.4f}]"
+        flag = "" if x["eff"] >= MIN_EFF else f"（约 {x['eff']:.1f} 段，样本不足）"
+        rows.append(f"| {name} | {x['recorded']} | {x['resolved']} | {x['rate']:.0%} | {bss}{flag} | {x['diff']:+.4f} {ci} | {bt_txt} |")
+    md += ["", "| 期限 / 事件 | 已记录 | 已到期 | 实际发生 | 技能分：只用 DVOL / 加多空比 | 加多空比后 Brier 之差（负 = 更好） | 回测技能分 |",
+           "|---|---|---|---|---|---|---|", *rows, ""]
     return md

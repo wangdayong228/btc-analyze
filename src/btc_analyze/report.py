@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import numpy as np
 import pandas as pd
@@ -10,9 +11,11 @@ import pandas as pd
 from btc_analyze import forward
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
-from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime
+from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime, shortmove
 from btc_analyze.scoring.components import COMPONENTS, LAYERS
 from btc_analyze.storage import Store, utcnow
+
+log = logging.getLogger(__name__)
 
 # 子项原始值对应的指标（用于格式化与数据新鲜度检查）
 RAW_INDICATOR = {
@@ -356,6 +359,13 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     # 先存档当天的预测（只记第一次），再统计截至当天的前向成绩
     forward.record(store, d, probs, float(row["composite"]), r.conclusion, r.weights_info.get("version", ""))
     fwd = forward.evaluate(store, r.indicators["price"], d)
+    try:  # 影子预测出错不影响日报
+        ohlc = shortmove.load_ohlc(store)
+        forward.record_shadow(store, d, shortmove.shadow_probs(ohlc, r.indicators, d))
+        shadow = forward.evaluate_shadow(store, ohlc, d)
+    except Exception:  # noqa: BLE001
+        log.exception("影子预测失败")
+        shadow = None
     md += _headline(r, close, states, st, vol, dr, probs)
     md.append("")
     md += _cycle_section(r, states, st)
@@ -469,6 +479,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md += _review(store, r, close)
     md.append("")
     md += forward.section(fwd)
+    if shadow is not None:
+        md += forward.shadow_section(shadow)
     if stale:
         md.append("---")
         md.append("数据滞后（最新值早于报告日 2 天以上，已沿用最近值）：" + "、".join(f"{META.get(k, ('', k))[1]}（{v:%m-%d}）" for k, v in sorted(stale.items())))

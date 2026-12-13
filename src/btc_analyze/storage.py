@@ -164,6 +164,19 @@ CREATE TABLE IF NOT EXISTS forecasts (
     PRIMARY KEY (data_date, h)
 );
 
+CREATE TABLE IF NOT EXISTS shadow_forecasts (
+    data_date DATE NOT NULL,        -- 影子预测（只存档、不展示），口径见 scoring/shortmove.py
+    h INTEGER NOT NULL,
+    event VARCHAR NOT NULL,         -- drop：最低价跌超 10%；big：涨或跌超 10%
+    model VARCHAR NOT NULL,         -- dvol / dvol_ls
+    p DOUBLE,
+    base DOUBLE,
+    code_version VARCHAR,
+    made_at TIMESTAMP,
+    on_time BOOLEAN,
+    PRIMARY KEY (data_date, h, event, model)
+);
+
 CREATE TABLE IF NOT EXISTS collect_log (
     run_at TIMESTAMP NOT NULL,
     collector VARCHAR NOT NULL,

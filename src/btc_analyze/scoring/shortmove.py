@@ -1,13 +1,13 @@
 """短期大波动概率：未来 h 天内最高价涨超 / 最低价跌超 MOVE 的概率（多特征岭回归逻辑模型）。
 
-回测第 13 节用这里的函数做逐日样本外检验：
+回测第 13 节用这里的函数做逐日样本外检验，日报用同一套函数做"影子预测"（只存档、不展示）：
 - 事件：未来 h 天内（不含当天）Binance 日线最高价 ≥ 收盘 ×(1+MOVE)，或最低价 ≤ 收盘 ×(1−MOVE)；
 - 特征按训练集标准化；收缩强度 LAM × 样本天数 / 365（只收缩斜率），理由同 prob.py；
 - 对日期 d，训练样本 = START 之后、结果已揭晓（日期 ≤ d − h）的日子。
 
 检验结论（2026-12-12）：DVOL 能预测"会不会大波动"，但几乎不知道方向；资金费率、持仓量等没有增量；
 全市场多空人数比是唯一对"急跌"有弱增量的信号，但比较了 36 组、且增量集中在 2024 年以后，证据不够硬，
-所以日报不展示。
+所以只作为影子预测接入前向验证（见 forward.py），用事后揭晓的成绩决定是否展示。
 """
 
 from __future__ import annotations
@@ -22,7 +22,20 @@ MOVE = 0.10
 LAM = 1.0
 MIN_TRAIN = 365
 
+# 影子预测：期限 × 事件 × 模型（模型名 → 特征列）
+SHADOW_H = (7, 14)
+SHADOW_EVENTS = ("drop", "big")
+SHADOW_MODELS = {"dvol": ["ldvol"], "dvol_ls": ["ldvol", "ls"]}
 EVENT_NAMES = {"big": f"涨或跌超 {MOVE:.0%}", "drop": f"跌超 {MOVE:.0%}", "rise": f"涨超 {MOVE:.0%}"}
+MODEL_NAMES = {"dvol": "只用 DVOL", "dvol_ls": "DVOL + 多空人数比"}
+
+# 回测第 13 节（2026-12-12，2022-04 起逐日样本外）的技能分，日报引用
+BACKTEST = {
+    (7, "drop"): {"dvol": 0.045, "dvol_ls": 0.076},
+    (7, "big"): {"dvol": 0.083, "dvol_ls": 0.091},
+    (14, "drop"): {"dvol": 0.043, "dvol_ls": 0.076},
+    (14, "big"): {"dvol": 0.086, "dvol_ls": 0.094},
+}
 
 
 def load_ohlc(store: Store) -> pd.DataFrame:
@@ -79,6 +92,17 @@ def _frame(f: pd.DataFrame, cols: list[str], y: pd.Series) -> pd.DataFrame:
     return df[df[cols].notna().all(axis=1)]
 
 
+def _predict_one(df: pd.DataFrame, cols: list[str], d: pd.Timestamp, h: int) -> tuple[float, float] | None:
+    tr = df.loc[: d - pd.Timedelta(days=h)].dropna(subset=["y"])
+    if len(tr) < MIN_TRAIN or d not in df.index:
+        return None
+    X = tr[cols].to_numpy()
+    mu, sd = X.mean(0), X.std(0) + 1e-9
+    w = fit_logit((X - mu) / sd, tr["y"].to_numpy())
+    x = (df.loc[d, cols].to_numpy(dtype=float) - mu) / sd
+    return float(1 / (1 + np.exp(-(w[0] + x @ w[1:])))), float(tr["y"].mean())
+
+
 def walk(f: pd.DataFrame, cols: list[str], y: pd.Series, h: int, test_start: pd.Timestamp, refit: int = 7) -> pd.DataFrame:
     """逐日样本外：训练样本的结果日 ≤ 当天，每 refit 天重新拟合（特征按训练集标准化）。"""
     df = _frame(f, cols, y)
@@ -94,3 +118,21 @@ def walk(f: pd.DataFrame, cols: list[str], y: pd.Series, h: int, test_start: pd.
         x = (df.loc[d, cols].to_numpy(dtype=float) - mu) / sd
         out[d] = (1 / (1 + np.exp(-(w[0] + x @ w[1:]))), base, df.loc[d, "y"])
     return pd.DataFrame(out, index=["p", "base", "y"]).T.dropna()
+
+
+def shadow_probs(ohlc: pd.DataFrame, ind: pd.DataFrame, d: pd.Timestamp) -> list[dict]:
+    """日期 d 的影子预测（每天用截至 d 已揭晓的样本重新拟合）；数据缺失的组合不给。"""
+    d = pd.Timestamp(d)
+    k = ohlc.loc[:d]
+    if d not in k.index:
+        return []
+    f = features(ind, k["close"])
+    out = []
+    for h in SHADOW_H:
+        T = targets(k["close"], k["high"], k["low"], h)
+        for ev in SHADOW_EVENTS:
+            for m, cols in SHADOW_MODELS.items():
+                r = _predict_one(_frame(f, cols, T[ev]), cols, d, h)
+                if r is not None:
+                    out.append({"h": h, "event": ev, "model": m, "p": r[0], "base": r[1]})
+    return out
