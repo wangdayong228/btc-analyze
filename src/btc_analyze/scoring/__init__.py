@@ -1,7 +1,8 @@
 """打分与合成（框架文档第 4 节）：子项 → 四层得分 → 综合分 → 结论、置信度、市场阶段。
 
 - 层得分 = 该层已有子项的加权平均（缺数据的子项不参与，同时记录覆盖率）；
-- 综合分 = Σ 层得分 × 层权重（C 30% / T 30% / S 20% / F 20%，缺层时按剩余权重归一）；
+- 综合分 = Σ 层得分 × 层权重（weights.json 里的 P5 权重 C 60% / T 20% / S 10% / F 10%；删掉该文件恢复初始的 30 / 30 / 20 / 20；
+  缺层时按剩余权重归一）；
 - 历史上每一天的分数都只用当天能看到的数据：指标本身无未来函数，结构子项逐日前推重算（周线只用已收盘的周 K）。
 """
 
@@ -76,22 +77,35 @@ def layer_scores(comp: pd.DataFrame, comp_weights: dict | None = None, layer_wei
     return df
 
 
+CONF_SIDE = 0.3  # 统计置信度时按综合分方向分组：≥ +0.3（略偏多及以上）与其余
+CONF_REASONS = {"高": "周期、趋势、结构层中有效的几层方向一致", "中": "各层方向不完全一致",
+                "低": "周期层与趋势层方向相反"}
+
+
+def confidence_level(c: float, t: float, s: float) -> str:
+    """框架 4.3 的置信度档位，只看层得分：周期层与趋势层明显冲突 → 低；|得分| ≥ 0.3 的层有两层以上且方向一致 → 高。"""
+    if np.isfinite(c) and np.isfinite(t) and c * t < 0 and abs(c) >= 0.5 and abs(t) >= 0.5:
+        return "低"
+    signs = {np.sign(x) for x in (c, t, s) if np.isfinite(x) and abs(x) >= 0.3}
+    n = sum(1 for x in (c, t, s) if np.isfinite(x) and abs(x) >= 0.3)
+    return "高" if n >= 2 and len(signs) == 1 else "中"
+
+
+def confidence_series(layers: pd.DataFrame) -> pd.Series:
+    return pd.Series([confidence_level(c, t, s) for c, t, s in layers[["C", "T", "S"]].to_numpy()], index=layers.index)
+
+
 def confidence(row: pd.Series, comp: pd.Series) -> tuple[str, list[str]]:
     """框架 4.3：各层方向一致 → 高；周期层与趋势层冲突 → 低并等待结构确认；高级别优先。"""
     notes = []
-    signs = [np.sign(row[l]) for l in ("C", "T", "S") if np.isfinite(row.get(l, np.nan)) and abs(row[l]) >= 0.3]
     c, t = row.get("C", np.nan), row.get("T", np.nan)
-    if np.isfinite(c) and np.isfinite(t) and c * t < 0 and abs(c) >= 0.5 and abs(t) >= 0.5:
-        level = "低"
+    level = confidence_level(c, t, row.get("S", np.nan))
+    if level == "低":
         if c > 0:
             notes.append("周期层偏低估而趋势仍向下：按框架规则等待结构确认（日线 / 周线一买、二买，或收复 200 日均线）。"
                          "P5 回测：2015 年以来 5 次此类情形，等到趋势层转正时价格多数已高出 8%～57%，但避开了期间最多 -33% 的回撤")
         else:
             notes.append("周期层偏高估而趋势仍向上：上涨可能延续，但要盯紧顶背离与卖点")
-    elif len(signs) >= 2 and len(set(signs)) == 1:
-        level = "高"
-    else:
-        level = "中"
     weekly_down = (comp.get("dow_1w", 0) or 0) < 0 or (comp.get("chan_1w", 0) or 0) < 0
     daily_buy = (comp.get("sig_1d", 0) or 0) > 0 or (comp.get("div_1d", 0) or 0) > 0
     if weekly_down and daily_buy:

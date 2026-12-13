@@ -11,7 +11,9 @@ import pandas as pd
 from btc_analyze import forward
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
-from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime, shortmove
+from btc_analyze.scoring import (
+    CONF_REASONS, CONF_SIDE, ScoreResult, conclusion, confidence_series, load_weights, prob, regime, shortmove,
+)
 from btc_analyze.scoring.components import COMPONENTS, LAYERS, tone, zone_text
 from btc_analyze.storage import Store, utcnow
 
@@ -243,6 +245,74 @@ def _prob_text(pr: dict) -> str:
     return "—" if pr.get("p") is None else f"**{pr['p']:.0%}**（历史基准 {pr['base']:.0%}）"
 
 
+def _tilt90(x: dict) -> str:
+    """90 天上涨概率与基准的差距及回测含义。"""
+    bt = prob.BACKTEST.get(90, {})
+    d = x["p"] - x["base"]
+    if not bt:
+        return ""
+    if d >= prob.EDGE:
+        return f"比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。"
+    if d <= -prob.EDGE:
+        return (f"比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨只有 {bt['low']:.0%}"
+                f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 7 段这样的行情。")
+    return "与基准相差不到 10 个百分点：没有明显的方向倾向。"
+
+
+LAYER_SHORT = {"C": "周期", "T": "趋势", "S": "结构", "F": "资金情绪"}
+
+
+def contributions(row: pd.Series, lw: dict) -> dict:
+    """各层对综合分的贡献 = 层得分 × 层权重（缺层时按剩余权重归一，与 layer_scores 一致），加总即综合分。"""
+    avail = [l for l in LAYERS if np.isfinite(row.get(l, np.nan))]
+    wsum = sum(lw.get(l, 0) for l in avail)
+    return {l: row[l] * lw.get(l, 0) / wsum for l in avail} if wsum else {}
+
+
+def conf_stats(layers: pd.DataFrame, price: pd.Series, bullish: bool, h: int = 90) -> pd.DataFrame:
+    """与给定综合分方向相同的历史日子，按置信度统计 h 天后上涨比例（只用已走完的行情）。"""
+    from btc_analyze.backtest import EVAL_START
+
+    lay = layers[layers.index >= EVAL_START].dropna(subset=["C", "T", "composite"])
+    lay = lay[(lay["composite"] >= CONF_SIDE) == bullish]
+    price = regime._daily(price)
+    fwd = (price.shift(-h) / price - 1).reindex(lay.index)
+    df = pd.DataFrame({"conf": confidence_series(lay), "r": fwd}).dropna()
+    rows = {}
+    for lv in ("高", "中", "低"):
+        g = df[df["conf"] == lv]
+        rows[lv] = {"days": len(g), "episodes": len(regime.episodes(g.index)), "up": (g["r"] > 0).mean() if len(g) else np.nan}
+    return pd.DataFrame(rows).T
+
+
+def _score_lines(r: ScoreResult, probs: list[dict]) -> list[str]:
+    row = r.layers.loc[r.date]
+    comp = row["composite"]
+    if not np.isfinite(comp):
+        return []
+    ct = contributions(row, r.layer_weights)
+    parts = " · ".join(f"{LAYER_SHORT[l]} {v:+.2f}" for l, v in ct.items())
+    out = [f"- 打分：综合分 **{comp:+.2f}**（{r.conclusion}）= {parts}（各层得分 × 权重）。90 天上涨概率就是由综合分换算的。"]
+    bullish = comp >= CONF_SIDE
+    cs = conf_stats(r.layers.iloc[:-1], r.indicators["price"], bullish)
+    side = f"综合分 ≥ +{CONF_SIDE} 的" if bullish else f"综合分 < +{CONF_SIDE} 的"
+    items = []
+    for lv, x in cs.iterrows():
+        if not x["days"]:
+            continue
+        t = f"{lv} {x['up']:.0%}（{int(x['episodes'])} 段）"
+        items.append(f"**{t}**" if lv == r.confidence else t)
+    line = f"- 置信度 **{r.confidence}**（{CONF_REASONS[r.confidence]}）。历史上{side}日子，90 天后上涨比例按置信度：" + " / ".join(items) + "。"
+    p90 = next((x for x in probs if x["h"] == 90 and x.get("p") is not None), None)
+    mine = cs.loc[r.confidence] if r.confidence in cs.index else None
+    if p90 and mine is not None and mine["days"] and np.isfinite(mine["up"]):
+        gap = mine["up"] - p90["p"]
+        if abs(gap) >= prob.EDGE:
+            line += (f"同类日子的实际上涨比例比今天的概率（{p90['p']:.0%}）{'低' if gap < 0 else '高'} {abs(gap) * 100:.0f} 个百分点，"
+                     f"上面的概率可能偏{'乐观' if gap < 0 else '悲观'}。")
+    return out + [line]
+
+
 def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame, vol: dict, dr: pd.DataFrame,
               probs: list[dict]) -> list[str]:
     row = r.layers.loc[r.date]
@@ -261,6 +331,10 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
     md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌（>30%）风险：**{level}** ｜ 30 天波动 **{vtxt}** ｜ "
               f"90 天上涨概率（参考）：{_prob_text(p90)}")
     md.append("")
+    if p90.get("p") is not None:
+        md.append(f"- 90 天上涨概率 {p90['p']:.0%} 指 90 天后收盘价高于今天（{_p(close)}）的可能性，不是涨幅；"
+                  f"历史上任意一天 90 天后上涨的比例是 {p90['base']:.0%}。" + _tilt90(p90))
+    md += _score_lines(r, probs)
     s, a = st.loc[key], st.loc["all"]
     md.append(f"- 历史上处于「{name}」的 {int(s['days'])} 天（{int(s['episodes'])} 段）：之后 180 天上涨占比 {s['up180']:.0%}、平均 {s['mean180']:+.0%}；"
               f"365 天上涨占比 {s['up365']:.0%}、平均 {s['mean365']:+.0%}（{int(s['ep365'])} 段）。全部日子分别为 {a['up180']:.0%} / {a['up365']:.0%}。")
@@ -333,15 +407,9 @@ def _prob_lines(probs: list[dict]) -> list[str]:
             continue
         md.append(f"| {x['h']} 天 | **{x['p']:.0%}** | {x['base']:.0%} | {ev} |")
         if x["h"] == 90 and bt:
-            d = x["p"] - x["base"]
-            if d >= prob.EDGE:
-                tilt.append(f"90 天上涨概率比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。")
-            elif d <= -prob.EDGE:
-                tilt.append(f"90 天上涨概率比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨只有 {bt['low']:.0%}"
-                            f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 7 段这样的行情。")
-            else:
-                tilt.append("90 天上涨概率与基准相差不到 10 个百分点：没有明显的方向倾向。")
+            tilt.append("90 天上涨概率" + _tilt90(x))
     return md + [""] + [f"- {t}" for t in tilt] + [
+        "- 上涨概率指到期时收盘价高于今天收盘价的可能性，不是涨幅。",
         "- 概率由综合分经逻辑回归换算（只用当天已知结果的历史，每天重新估计），取代原来按结论标签统计的命中率："
         "标签只有 5 档，偏空的日子大多被并进「中性」；按周期状态分格子统计在样本外反而更差（回测第 12 节）。"]
 

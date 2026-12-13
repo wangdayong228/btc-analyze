@@ -196,3 +196,16 @@ tr.off .zone { opacity: 0.5; }
 }
 
 @media (max-width: 600px) { .top { position: static; } .viz-root { padding: 0 12px 24px; } }
+
+/* 综合分拆解 */
+.decomp { width: 100%; height: auto; display: block; font-size: 12px; }
+.decomp .band { fill: var(--hover); }
+.decomp .cut { stroke: var(--grid); stroke-dasharray: 3 3; }
+.decomp .zero { stroke: var(--axis); }
+.decomp .sep { stroke: var(--grid); }
+.decomp .zone-lbl { fill: var(--text-secondary); font-size: 11px; }
+.decomp .row-lbl { fill: var(--text-primary); }
+.decomp .row-sub, .decomp .row-val { fill: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.decomp .strong { fill: var(--text-primary); font-weight: 600; }
+.decomp .bar-pos { fill: var(--risk-low); }
+.decomp .bar-neg { fill: var(--risk-high); }

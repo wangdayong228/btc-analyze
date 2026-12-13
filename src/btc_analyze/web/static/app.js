@@ -248,6 +248,31 @@
   }
 
   // ---------- 截至所选日期的统计 ----------
+  // 置信度档位（与 scoring.confidence_level 一致）：周期层与趋势层明显冲突 → 低；|得分| ≥ 0.3 的层有两层以上且方向一致 → 高
+  function confLevel(c, t, s) {
+    if (fin(c) && fin(t) && c * t < 0 && Math.abs(c) >= 0.5 && Math.abs(t) >= 0.5) return "低";
+    const xs = [c, t, s].filter((x) => fin(x) && Math.abs(x) >= 0.3);
+    return xs.length >= 2 && new Set(xs.map(Math.sign)).size === 1 ? "高" : "中";
+  }
+  // 与所选日综合分方向相同（≥ +0.3 / 以下）的历史日子，按置信度统计 h 天后上涨比例（与 report.conf_stats 一致）
+  function confStats(d, bullish, h = 90) {
+    const L = S.hist.layers, side = S.idx.confidence.side, idx = { 高: [], 中: [], 低: [] }, up = { 高: 0, 中: 0, 低: 0 };
+    for (let i = S.e0; i + h <= d; i++) {
+      const c = L.C[i], t = L.T[i], comp = L.composite[i], f = S.fwd[h][i];
+      if (!fin(c) || !fin(t) || !fin(comp) || !fin(f) || (comp >= side) !== bullish) continue;
+      const lv = confLevel(c, t, L.S ? L.S[i] : null);
+      idx[lv].push(i);
+      if (f > 0) up[lv]++;
+    }
+    return ["高", "中", "低"].map((lv) => ({ lv, days: idx[lv].length, episodes: episodes(idx[lv]), up: idx[lv].length ? up[lv] / idx[lv].length : NaN }));
+  }
+  // 各层对综合分的贡献 = 层得分 × 层权重（缺层时按剩余权重归一），加总即综合分
+  function contributions(d) {
+    const L = S.hist.layers, avail = S.idx.layers.filter((l) => fin(L[l.key] && L[l.key][d]));
+    const wsum = avail.reduce((a, l) => a + (l.weight || 0), 0);
+    return avail.map((l) => ({ ...l, score: L[l.key][d], contrib: wsum ? (L[l.key][d] * (l.weight || 0)) / wsum : NaN }));
+  }
+
   function stateStats(d) {
     const rows = {};
     const keys = S.idx.states.map((s) => s.key);
@@ -355,6 +380,57 @@
       detail ? el("div", { class: "detail" }, detail) : null);
   }
 
+  // 综合分拆解：每层一根条（层得分 × 权重），正绿负红，最后一根是综合分；背景按结论阈值分档
+  function scoreCard(d, comp, p90) {
+    const rows = contributions(d), conc = conclusionOf(comp);
+    const W = 640, LW = 150, RW = 54, rowH = 26, top = 24, X0 = LW, X1 = W - RW;
+    const H = top + (rows.length + 1) * rowH + 14;
+    const x = (v) => X0 + ((Math.max(-2, Math.min(2, v)) + 2) / 4) * (X1 - X0);
+    const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, class: "decomp", role: "img",
+      "aria-label": `综合分 ${sc(comp)} 由各层贡献组成：` + rows.map((r) => `${r.name} ${sc(r.contrib)}`).join("，") });
+    // 分档背景与标注
+    const cuts = S.idx.conclusions.map(([th]) => th).filter((th) => th > -2).sort((a, b) => a - b); // -1, -0.3, 0.3, 1
+    const edges = [-2, ...cuts, 2];
+    const names = ["偏空", "略偏空", "中性", "略偏多", "偏多"];
+    for (let k = 0; k < edges.length - 1; k++) {
+      const a = x(edges[k]), b = x(edges[k + 1]);
+      if (k % 2 === 0) svg.append(sv("rect", { x: a, y: top - 4, width: b - a, height: H - top - 6, class: "band" }));
+      svg.append(sv("text", { x: (a + b) / 2, y: 14, class: "zone-lbl", "text-anchor": "middle" }, names[k]));
+    }
+    for (const th of cuts) svg.append(sv("line", { x1: x(th), x2: x(th), y1: top - 4, y2: H - 10, class: "cut" }));
+    svg.append(sv("line", { x1: x(0), x2: x(0), y1: top - 4, y2: H - 10, class: "zero" }));
+    const bar = (i, v, label, sub, strong) => {
+      const y = top + i * rowH, a = x(0), b = x(v);
+      svg.append(sv("text", { x: 0, y: y + 13, class: strong ? "row-lbl strong" : "row-lbl" }, label));
+      if (sub) svg.append(sv("text", { x: LW - 8, y: y + 13, class: "row-sub", "text-anchor": "end" }, sub));
+      if (fin(v)) {
+        svg.append(sv("rect", { x: Math.min(a, b), y: y + (strong ? 2 : 4), width: Math.max(1, Math.abs(b - a)), height: strong ? 14 : 10,
+          rx: 2, class: v >= 0 ? "bar-pos" : "bar-neg" }));
+        svg.append(sv("text", { x: X1 + 6, y: y + 13, class: strong ? "row-val strong" : "row-val" }, sc(v)));
+      }
+    };
+    rows.forEach((r, i) => bar(i, r.contrib, r.name, `${sc(r.score)} × ${Math.round((r.weight || 0) * 100)}%`, false));
+    svg.append(sv("line", { x1: 0, x2: W, y1: top + rows.length * rowH - 3, y2: top + rows.length * rowH - 3, class: "sep" }));
+    bar(rows.length, comp, `综合分（${conc}）`, null, true);
+
+    // 置信度与同类历史
+    const C = S.hist.layers.C[d], T = S.hist.layers.T[d], Sl = S.hist.layers.S ? S.hist.layers.S[d] : null;
+    const lv = confLevel(C, T, Sl), side = S.idx.confidence.side, bullish = comp >= side;
+    const cs = confStats(d, bullish).filter((x) => x.days);
+    const items = cs.map((x) => `${x.lv === lv ? "**" : ""}${x.lv} ${pct(x.up, false)}（${x.episodes} 段）${x.lv === lv ? "**" : ""}`);
+    let txt = `置信度 **${lv}**（${S.idx.confidence.reasons[lv]}）。截至该日，综合分${bullish ? " ≥ " : " < "}+${side} 的日子 90 天后上涨比例按置信度：${items.join(" / ")}。`;
+    const mine = cs.find((x) => x.lv === lv);
+    if (p90 && mine && fin(mine.up) && Math.abs(mine.up - p90.p) >= S.idx.prob.edge) {
+      const gap = mine.up - p90.p;
+      txt += `同类日子的实际上涨比例比该日的概率（${pct(p90.p, false)}）${gap < 0 ? "低" : "高"} ${Math.abs(gap * 100).toFixed(0)} 个百分点，概率可能偏${gap < 0 ? "乐观" : "悲观"}。`;
+    }
+    return el("div", { class: "card" },
+      el("h2", {}, "综合分拆解"),
+      el("div", { class: "chart-wrap" }, svg),
+      el("p", {}, rich(txt)),
+      el("p", { class: "hint" }, "每根条 = 层得分 × 层权重，加起来就是综合分；90 天上涨概率由综合分换算。条越长，这一层对结论的影响越大。"));
+  }
+
   function table(head, rows, { numCols = [] } = {}) {
     const t = el("table", {},
       el("thead", {}, el("tr", {}, head.map((h, j) => el("th", { class: numCols.includes(j) ? "num" : null }, h)))),
@@ -403,8 +479,11 @@
       tile("30 天波动（1σ）", v30 ? `±${((Math.exp(v30.sigma) - 1) * 100).toFixed(0)}%` : "—",
         v30 ? `${fmtP(v30.lo1)} ～ ${fmtP(v30.hi1)}（${vol.source.startsWith("DVOL") ? "DVOL" : "实现波动"}）` : null),
       tile("90 天上涨概率（参考）", p90 ? pct(p90.p, false) : "—",
-        `${p90 ? `历史基准 ${pct(p90.base, false)}；` : ""}${p30 ? `30 天 ${pct(p30.p, false)}（基准 ${pct(p30.base, false)}，只作参考）；` : ""}`
+        `90 天后收盘高于当日的可能性，不是涨幅。${p90 ? `历史基准 ${pct(p90.base, false)}；` : ""}${p30 ? `30 天 ${pct(p30.p, false)}（基准 ${pct(p30.base, false)}，只作参考）；` : ""}`
         + `短期倾向 ${view ? view.conclusion : conclusionOf(comp)}（综合分 ${sc(comp)}）`)));
+
+    // 打分拆解
+    if (fin(comp)) parts.push(scoreCard(d, comp, p90));
 
     // 要点
     const bl = [];
