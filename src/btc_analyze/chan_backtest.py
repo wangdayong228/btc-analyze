@@ -17,6 +17,16 @@
 - 随机基准 2（只对出场 A）：随机入场 + 同样的止损距离 + 同样的缠论反向信号出场。基准 1 的时间出场不会"看信号
   离场"，所以 A 胜过基准 1 可能只是出场规则的功劳；胜过基准 2 才说明缠论买卖点本身选对了入场时机。
 - 每个信号独立计一笔（可能重叠持仓），统计的是单笔期望，不是资金曲线。
+
+两项补充检验（2026-12-13，方案事先定好、不做寻优，只看日线和 4 小时）：
+- 出场方法对比（只做多）：同一批入场、同一初始止损，只换出场规则——缠论反向信号、持有固定根数
+  （= 缠论出场的持有中位）、收盘跌破同级别 20 / 50 均线、吊灯止损（入场后最高收盘 − 3×ATR14）、固定 2R。
+  入场用缠论买点，以及 EXIT_POOL 个随机入场（止损距离从缠论买点抽样）；比较配对差的 90% 区间、
+  去掉最好 5 笔后的差，以及随机入场下缠论出场胜过其他出场的比例。开盘离场（信号 / 到期 / 均线）先于同根 K 线的
+  盘中止损；盘中止损与止盈同根触及时按止损算。
+- 周期状态过滤：买点只在"低估·趋势向下 / 低估·趋势企稳 / 中性·趋势向上"三种状态里接受，卖点只在其余状态里接受
+  （状态 = 入场前最后一根已收盘日线的状态，与日报同一规则）。比较过滤内外的期望（置换检验），
+  以及"同样状态里随机入场 + 同样的缠论出场"。
 """
 
 from __future__ import annotations
@@ -31,6 +41,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from btc_analyze.scoring import regime
 from btc_analyze.structure import chan, load_bars
 
 log = logging.getLogger(__name__)
@@ -50,6 +61,13 @@ PERIODS = [
     (pd.Timestamp("2019-01-01"), pd.Timestamp("2022-12-31"), "2019–2022"),
     (pd.Timestamp("2023-01-01"), pd.Timestamp("2100-01-01"), "2023 至今"),
 ]
+EXIT_LEVELS = ("1d", "4h")
+EXIT_RULES = {"chan": "缠论反向信号", "hold": "持有固定根数", "ma20": "跌破 20 均线", "ma50": "跌破 50 均线",
+              "atr3": "吊灯止损 3×ATR", "2R": "固定 2R"}
+EXIT_POOL = 6000
+EXIT_MAXH = 4000
+FAV_STATES = ("bottom", "recovery", "bull_mid")
+FILTER_SIM = 300
 _NUM = re.compile(r"([\d,]+(?:\.\d+)?)\s*$")
 
 
@@ -195,6 +213,184 @@ def random_baseline(px: Px, tr: pd.DataFrame, mode: str, lo: int, rng: np.random
     return means
 
 
+# ---------------- 补充 1：出场方法对比（只做多） ----------------
+
+def _ext(bars: pd.DataFrame) -> dict:
+    o, h, l, c = (bars[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
+    pc = np.r_[c[0], c[:-1]]
+    tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
+    cs = pd.Series(c)
+    return {"o": o, "h": h, "l": l, "c": c, "n": len(o), "atr": pd.Series(tr).rolling(14).mean().to_numpy(),
+            "ma20": cs.rolling(20).mean().to_numpy(), "ma50": cs.rolling(50).mean().to_numpy()}
+
+
+def _first(mask: np.ndarray) -> int | None:
+    i = int(np.argmax(mask)) if mask.size else 0
+    return i if mask.size and mask[i] else None
+
+
+def exit_trade(P: dict, e: int, rp: float, rule: str, sell_seen: np.ndarray, hold_n: int) -> tuple[float, float, int]:
+    """位置 e 开盘做多、止损距离 rp，按 rule 出场；返回 (R, 扣成本收益, 持有根数)。"""
+    end = min(P["n"], e + EXIT_MAXH)
+    o, h, l, c = P["o"][e:end], P["h"][e:end], P["l"][e:end], P["c"][e:end]
+    L, entry = len(o), o[0]
+    stop, risk = entry * (1 - rp), entry * rp
+    lvl = np.full(L, stop)
+    if rule == "atr3":  # 吊灯止损随收盘上移，作用于下一根
+        trail = np.nan_to_num(np.maximum.accumulate(c) - 3 * P["atr"][e:end], nan=-np.inf)
+        lvl[1:] = np.maximum(stop, np.maximum.accumulate(trail[:-1]))
+    cand = []  # (位置, 成交价, 同根优先级)：开盘离场 0 < 盘中止损 1 < 盘中止盈 2
+    j = _first(l <= lvl)
+    if j is not None:
+        cand.append((j, min(o[j], lvl[j]), 1))
+    if rule == "2R":
+        j = _first(h >= entry + TARGET_R * risk)
+        if j is not None:
+            cand.append((j, max(o[j], entry + TARGET_R * risk), 2))
+    elif rule == "chan":
+        k = np.searchsorted(sell_seen, e)
+        if k < len(sell_seen) and sell_seen[k] + 1 - e < L:
+            cand.append((int(sell_seen[k]) + 1 - e, o[sell_seen[k] + 1 - e], 0))
+    elif rule == "hold":
+        j = max(hold_n - 1, 1)
+        if j < L:
+            cand.append((j, o[j], 0))
+    elif rule in ("ma20", "ma50"):
+        j = _first(c < P[rule][e:end])
+        if j is not None and j + 1 < L:
+            cand.append((j + 1, o[j + 1], 0))
+    i, px = (min(cand, key=lambda x: (x[0], x[2]))[:2]) if cand else (L - 1, c[-1])
+    ret = px / entry - 1 - 2 * COST
+    return ret * entry / risk, ret, i + 1
+
+
+def exit_section(res: "LevelResult", bars: pd.DataFrame, seed: int = 5) -> list[str]:
+    rng = np.random.default_rng(seed)
+    tr = res.trades["signal"]
+    tr = tr[(~tr["skipped"]) & (tr["side"] == 1)]
+    if len(tr) < 30:
+        return []
+    P = _ext(bars)
+    sell_seen = np.sort(res.signals.loc[res.signals["kind"].isin(SELL_KINDS), "seen"].to_numpy())
+    hold_n = int(tr["hold"].median())
+    pos = {t: i for i, t in enumerate(bars.index)}
+    ent, rps = np.array([pos[t] for t in tr["time"]]), tr["risk_pct"].to_numpy()
+    rent, rrp = rng.integers(WARMUP, P["n"] - 2, EXIT_POOL), rng.choice(rps, EXIT_POOL)
+    act = {r: np.array([exit_trade(P, e, rp, r, sell_seen, hold_n) for e, rp in zip(ent, rps)]) for r in EXIT_RULES}
+    rnd = {r: np.array([exit_trade(P, e, rp, r, sell_seen, hold_n)[0] for e, rp in zip(rent, rrp)]) for r in EXIT_RULES}
+    k = len(ent)
+    idx = rng.integers(0, EXIT_POOL, (2000, k))
+    c = act["chan"][:, 0]
+    top = np.argsort(c)[-5:]
+    keep = np.setdiff1d(np.arange(k), top)
+    md = [f"### {LEVEL_NAME[res.level]}（缠论买点 {k} 笔，固定持有 {hold_n} 根）", "",
+          "| 出场 | 期望（R） | 去掉最好 5 笔 | 胜率 | 平均单笔 | 持有中位（根） | 缠论出场 − 本方案（90% 区间） | 去掉缠论最好 5 笔后之差 | 随机入场：期望（R） | 随机入场下缠论出场更好的比例 |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    for r, name in EXIT_RULES.items():
+        a = act[r]
+        d = c - a[:, 0]
+        bs = [d[rng.integers(0, k, k)].mean() for _ in range(2000)]
+        ex5 = np.sort(a[:, 0])[:-5].mean()
+        diff = "—" if r == "chan" else f"{d.mean():+.2f} [{np.percentile(bs, 5):+.2f}, {np.percentile(bs, 95):+.2f}]"
+        dk = "—" if r == "chan" else f"{d[keep].mean():+.2f}"
+        win = "—" if r == "chan" else f"{(rnd['chan'][idx].mean(1) > rnd[r][idx].mean(1)).mean():.0%}"
+        md.append(f"| {name} | **{a[:, 0].mean():+.2f}** | {ex5:+.2f} | {(a[:, 0] > 0).mean():.0%} | {a[:, 1].mean():+.1%} | "
+                  f"{np.median(a[:, 2]):.0f} | {diff} | {dk} | {rnd[r].mean():+.2f} | {win} |")
+    md += ["", f"缠论出场最好 5 笔：{', '.join(f'{x:.1f}R' for x in np.sort(c[top])[::-1])}，占总 R 的 {c[top].sum() / c.sum():.0%}。", "",
+           "分段（期望 R）：", "", "| 时段 | 笔数 | " + " | ".join(EXIT_RULES.values()) + " |",
+           "|---|---|" + "---|" * len(EXIT_RULES)]
+    tt = tr["time"].to_numpy()
+    for a0, b0, lab in PERIODS:
+        m = (tt >= np.datetime64(a0)) & (tt <= np.datetime64(b0))
+        if m.any():
+            md.append(f"| {lab} | {m.sum()} | " + " | ".join(f"{act[r][m, 0].mean():+.2f}" for r in EXIT_RULES) + " |")
+    return md + [""]
+
+
+# ---------------- 补充 2：周期状态过滤 ----------------
+
+def _state_at(states: pd.Series, t) -> str | None:
+    """入场时已收盘的最后一根日线的状态。"""
+    return states.get((pd.Timestamp(t) - pd.Timedelta(days=1)).floor("D"))
+
+
+def _perm_p(a: np.ndarray, b: np.ndarray, rng: np.random.Generator, reps: int = 5000) -> float:
+    allr, d, k = np.r_[a, b], a.mean() - b.mean(), len(a)
+    sims = [(lambda x: x[:k].mean() - x[k:].mean())(rng.permutation(allr)) for _ in range(reps)]
+    return float((np.array(sims) >= d).mean())
+
+
+def _random_in(px: Px, tr: pd.DataFrame, allowed: np.ndarray, opp_seen: dict, rng: np.random.Generator) -> np.ndarray:
+    """随机入场限定在 allowed 位置，同止损距离 + 同样的缠论反向信号出场；返回每次模拟的平均 R。"""
+    n = len(px.o)
+    pool = allowed[allowed <= n - 2]
+    means = np.empty(FILTER_SIM)
+    for k in range(FILTER_SIM):
+        rs = []
+        for side, rp in zip(tr["side"].to_numpy(), tr["risk_pct"].to_numpy()):
+            e = int(pool[rng.integers(len(pool))])
+            entry = px.o[e]
+            arr = opp_seen[side]
+            k2 = np.searchsorted(arr, e)
+            exit_i = int(arr[k2]) + 1 if k2 < len(arr) and arr[k2] + 1 < n else None
+            exit_px, _, _ = simulate(px, e, side, entry * (1 - side * rp), None, exit_i)
+            rs.append(_r(entry, exit_px, side, entry * rp)[1])
+        means[k] = np.mean(rs)
+    return means
+
+
+def filter_section(res: "LevelResult", bars: pd.DataFrame, states: pd.Series, seed: int = 11) -> list[str]:
+    rng = np.random.default_rng(seed)
+    px = Px(*(bars[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close")))
+    bar_state = np.array([_state_at(states, t) for t in bars.index], dtype=object)
+    opp_seen = {1: np.sort(res.signals.loc[res.signals["kind"].isin(SELL_KINDS), "seen"].to_numpy()),
+                -1: np.sort(res.signals.loc[res.signals["kind"].isin(BUY_KINDS), "seen"].to_numpy())}
+    tr = res.trades["signal"]
+    tr = tr[~tr["skipped"]].copy()
+    tr["state"] = [_state_at(states, t) for t in tr["time"]]
+    md = []
+    for side, name in ((1, "买点"), (-1, "卖点")):
+        g = tr[(tr["side"] == side) & tr["state"].notna()]
+        ok = set(FAV_STATES) if side == 1 else set(regime.STATES) - set(FAV_STATES)
+        inn = g["state"].isin(ok)
+        gi, go = g[inn], g[~inn]
+        if len(gi) < 5 or len(go) < 5:
+            continue
+        allowed = np.where(np.isin(bar_state, list(ok)))[0]
+        allowed = allowed[allowed >= WARMUP]
+        base = _random_in(px, gi, allowed, opp_seen, rng)
+        segs = []
+        for a0, b0, lab in PERIODS:
+            si, so = gi[(gi["time"] >= a0) & (gi["time"] <= b0)], go[(go["time"] >= a0) & (go["time"] <= b0)]
+            segs.append(f"{lab} {si['R'].mean():+.2f} / {so['R'].mean():+.2f}" if len(si) and len(so) else f"{lab} —")
+        md.append(f"| {LEVEL_NAME[res.level]} | {name} | {len(gi)} 笔 **{gi['R'].mean():+.2f}** | {len(go)} 笔 {go['R'].mean():+.2f} | "
+                  f"{_perm_p(gi['R'].to_numpy(), go['R'].to_numpy(), rng):.2f} | {base.mean():+.2f} | {(base >= gi['R'].mean()).mean():.2f} | "
+                  + "；".join(segs) + " |")
+    return md
+
+
+def supplement(results: list["LevelResult"], bars_by_level: dict, states: pd.Series | None) -> str:
+    md = ["## 补充 1：出场方法对比（只做多）", "",
+          "同一批缠论买点、同一初始止损（缠论止损位），只换出场规则；另用 "
+          f"{EXIT_POOL} 个随机入场（止损距离从缠论买点抽样）检验结论是否依赖缠论买点。"
+          "参数都取常用默认值，不做寻优。90% 区间为逐笔配对差的自助法区间（同期持仓有重叠，区间偏窄）。", ""]
+    for res in results:
+        if res.level in EXIT_LEVELS:
+            md += exit_section(res, bars_by_level[res.level])
+    if states is not None:
+        names = "、".join(regime.STATES[k][0] for k in FAV_STATES)
+        md += ["## 补充 2：按周期状态过滤（出场 A）", "",
+               f"买点只在 {names} 里接受，卖点只在其余状态里接受；状态 = 入场前最后一根已收盘日线的状态（含滞后带和确认期，与日报一致）。"
+               f"置换检验 p = 随机分组后过滤内外之差 ≥ 实际之差的比例；同状态随机基准 {FILTER_SIM} 次。", "",
+               "| 级别 | 方向 | 过滤内 | 过滤外 | 内外之差 p | 同状态随机入场 + 缠论出场 | p | 分段（内 / 外） |",
+               "|---|---|---|---|---|---|---|---|"]
+        for res in results:
+            if res.level in EXIT_LEVELS:
+                md += filter_section(res, bars_by_level[res.level], states)
+        md.append("")
+    return "\n".join(md)
+
+
 # ---------------- 汇总 ----------------
 
 def _stats(t: pd.DataFrame) -> dict:
@@ -332,4 +528,14 @@ def run(store, levels=("1w", "1d", "4h")) -> tuple[str, dict]:
         res = run_level(bars_by_level[lv], lv)
         log.info("%s：信号 %d 个，用时 %.0fs", lv, len(res.signals), res.seconds)
         results.append(res)
-    return render(results, bars_by_level), {r.level: r for r in results}
+    states = None
+    try:
+        sc = store.con.execute("SELECT date, key, value FROM scores WHERE key IN ('C', 'T')").df()
+        if not sc.empty:
+            lay = sc.pivot(index="date", columns="key", values="value")
+            lay.index = pd.DatetimeIndex(lay.index)
+            states = regime.state_series(lay.sort_index()).dropna()
+    except Exception:  # noqa: BLE001 —— 还没跑过 report 时没有分数
+        log.warning("没有周期状态分数，跳过状态过滤检验")
+    md = render(results, bars_by_level) + "\n" + supplement(results, bars_by_level, states)
+    return md, {r.level: r for r in results}
