@@ -449,7 +449,10 @@ def _short_term(r: ScoreResult, probs: list[dict]) -> list[str]:
 
 def _shortpos_cell(sig: str, v: float | None) -> str:
     t = shortpos.tone(sig, v)
-    return "—" if t is None else f"{DOTS[t]} {shortpos.label(sig, v)}"
+    if t is None:
+        return "—"
+    arrow = {2: "↑", 0: "↓"}.get(int(shortpos.tier(v)), "")  # 箭头表示信号高低，颜色表示偏多 / 偏空
+    return f"{DOTS[t]} {shortpos.label(sig, v)}{arrow}"
 
 
 def _shortpos_view(vals: dict | None, back: list[dict]) -> dict | None:
@@ -490,7 +493,7 @@ def _shortpos_lines(vals: dict, back: list[dict]) -> list[str]:
         md.append(f"- {b['h']} 天前（{b['date']:%m-%d}）：{sigs} → 之后 {b['h']} 天 **{b['ret']:+.1%}**{mark}")
     md += ["- 短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，"
            "不是超买）；2022-10 以来效果减半、区间含 0。多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，"
-           "越拥挤之后越容易跌，近期依然成立。",
+           "越拥挤之后越容易跌，近期依然成立。档位后的 ↑ / ↓ 表示信号处在高档 / 低档，颜色表示偏多 / 偏空。",
            "- 只是短线时机参考，不进综合分。两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币；"
            "累计前向成绩见第 9 节，满一年后按事先定好的规则决定转正或撤下（回测第 14 节）。", ""]
     return md

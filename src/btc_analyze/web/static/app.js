@@ -514,16 +514,20 @@
     return el("div", { class: "table-wrap" }, t);
   }
 
-  // 各档阈值与偏向，与 scoring/shortpos.py 的 CUTS、TONE 一致
+  // 各档阈值与偏向，与 scoring/shortpos.py 的 CUTS、TONE 一致。箭头表示信号高低（↑ 高档、↓ 低档），颜色表示偏多 / 偏空
   const SHORTPOS_HOW = {
-    mom: "≥ 67% ▲强（偏多）；33%～67% 中、< 33% 弱，都无明显倾向",
-    crowd: "≥ 67% ▼拥挤（偏空）；< 33% ▲不拥挤（偏多）；中间为中性",
+    mom: "≥ 67% 强↑ 偏多；< 33% 弱↓、中间为中，都无明显倾向",
+    crowd: "≥ 67% 拥挤↑ 偏空；< 33% 不拥挤↓ 偏多；中间为中性",
   };
+  const shortposTier = (v) => (!fin(v) ? null : v >= 2 / 3 ? 2 : v >= 1 / 3 ? 1 : 0);
   // 短线位置（试用）：当天两个信号的档位 + 7 / 14 天前存档档位的到期回看（数据来自存档日报 view.shortpos）
   function shortposCard(sp) {
-    const zoneOf = (x) => (x.tone == null ? el("span", { class: "muted" }, "—")
-      : el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}` },
-        x.tone ? el("span", { class: "zm", "aria-hidden": "true" }, x.tone > 0 ? "▲" : "▼") : null, x.label));
+    const zoneOf = (x) => {
+      const t = shortposTier(x.value);
+      if (x.tone == null || t == null) return el("span", { class: "muted" }, "—");
+      return el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}`, title: `${t === 2 ? "高档" : t === 0 ? "低档" : "中档"}；${TONE_NAMES[x.tone]}` },
+        x.label + (t === 2 ? "↑" : t === 0 ? "↓" : ""));
+    };
     const rows = sp.signals.map((x) => {
       const bt = (h) => {
         const b = (x.backtest || []).find((y) => y.h === h);
@@ -550,6 +554,7 @@
     kids.push(el("p", { class: "hint" },
       "短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，不是超买）；2022-10 以来效果减半。"
       + "多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，越拥挤之后越容易跌。"
+      + "档位后的 ↑ / ↓ 表示信号处在高档 / 低档，颜色表示偏多（绿）/ 偏空（红）/ 无明显倾向（灰）。"
       + "只是短线时机参考，不进综合分；两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币。累计前向成绩见日报全文第 9 节。"));
     return el("div", { class: "card" }, ...kids);
   }
