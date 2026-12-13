@@ -29,16 +29,53 @@ class Component:
     rule: str           # 打分规则说明
 
 
+@dataclass(frozen=True)
+class Zones:
+    """按区间打分的子项：阈值、各区间分数和名称只在这里定义一次，打分、报告、网页都从这里读。
+
+    区间 i 为 [edges[i-1], edges[i])（与 _bins 一致）；scale 先乘到原始值上再比较；
+    disp / unit 只用于把阈值写成文字；ranges 可覆盖自动生成的区间文字。
+    """
+    edges: tuple[float, ...]
+    scores: tuple[float, ...]
+    names: tuple[str, ...]
+    unit: str = ""
+    scale: float = 1.0
+    disp: float = 1.0
+    ranges: tuple[str, ...] | None = None
+    note: str = ""
+
+    def range_texts(self) -> tuple[str, ...]:
+        if self.ranges:
+            return self.ranges
+        e = [f"{x * self.disp:g}{self.unit}" for x in self.edges]
+        return (f"<{e[0]}", *[f"{a}～{b}" for a, b in zip(e, e[1:])], f"≥{e[-1]}")
+
+    def index(self, value: float) -> int:
+        return int(np.searchsorted(np.asarray(self.edges), value * self.scale, side="right"))
+
+    def score(self, x: pd.Series) -> pd.Series:
+        return _bins(x * self.scale if self.scale != 1 else x, list(self.edges), list(self.scores))
+
+    def rule(self) -> str:
+        txt = "，".join(f"{r} {s:+g}（{n}）".replace(" +0（", " 0（") for r, s, n in zip(self.range_texts(), self.scores, self.names))
+        return txt + (f"（{self.note}）" if self.note else "")
+
+
 def _bins(x: pd.Series, edges: list[float], scores: list[float]) -> pd.Series:
     """按区间映射：edges 升序，len(scores) == len(edges) + 1。"""
     out = pd.Series(np.select([x < e for e in edges], scores[:-1], scores[-1]), index=x.index, dtype=float)
     return out.where(x.notna())
 
 
+PCT_ZONES = Zones((0.1, 0.3, 0.7, 0.9), (2, 1, 0, -1, -2), ("极低估", "偏低估", "中性", "偏高估", "极高估"),
+                  ranges=("分位 <10%", "分位 10～30%", "分位 30～70%", "分位 70～90%", "分位 ≥90%"))
+
+
 def pct_score(x: pd.Series, window: int = 4 * 365) -> pd.Series:
     """截至当天、最近 window 天内的分位数 → 分数（越高越贵 → 越负）。"""
     pct = x.rolling(window, min_periods=window).rank(pct=True)
-    return _bins(pct, [0.1, 0.3, 0.7, 0.9], [2, 1, 0, -1, -2]).where(pct.notna())
+    return PCT_ZONES.score(pct).where(pct.notna())
 
 
 C_PCT = {
@@ -50,17 +87,76 @@ C_PCT = {
     "price_vs_wma_200": "价格 / 200 周均线",
 }
 
+# 子项 key -> 区间定义（原始值取 raw[key]）
+ZONES: dict[str, Zones] = {
+    **{f"pct_{k}": PCT_ZONES for k in C_PCT},
+    "ahr999": Zones((0.45, 1.2, 2.5, 4), (2, 1, 0, -1, -2), ("抄底区", "定投区", "观望区", "偏贵", "顶部区")),
+    "supply_in_profit": Zones((55, 70, 90, 97), (2, 1, 0, -1, -2),
+                              ("极低·底部特征", "偏低", "中性", "偏高", "极高·顶部特征"), unit="%"),
+    "pi_cycle": Zones((0.85, 0.95), (0, -1, -2), ("未接近", "接近触发", "即将或已触发·顶部信号")),
+    "halving_phase": Zones((365, 850), (1, -1, 1), ("减半后第一年", "历次顶部与熊市阶段", "进入历次底部时段"),
+                           unit=" 天"),
+    "mvrv_overlay": Zones((0.8, 1.2), (1, 0, -1), ("低于往轮同期", "与往轮同期相当", "高于往轮同期")),
+    "funding": Zones((-0.01, 0, 0.03, 0.05), (2, 1, 0, -1, -2), ("空头拥挤", "偏空", "正常", "多头偏热", "多头拥挤"),
+                     unit="%", scale=100, note="逆向"),
+    "basis": Zones((0, 0.03, 0.12, 0.20), (2, 1, 0, -1, -2), ("贴水", "低升水", "正常", "偏高", "过热"),
+                   unit="%", disp=100, note="逆向"),
+    "oi_change": Zones((-15, 15), (1, 0, -1), ("去杠杆", "正常", "杠杆堆积"), unit="%"),
+    "fear_greed": Zones((21, 36, 66, 81), (2, 1, 0, -1, -2), ("极度恐惧", "恐惧", "中性", "贪婪", "极度贪婪"),
+                        ranges=("≤20", "21～35", "36～65", "66～80", "≥81"), note="逆向"),
+    "ls_ratio": Zones((1, 2.5), (1, 0, -1), ("空方人数占优", "正常", "散户过度看多"), note="逆向"),
+    "stablecoin": Zones((-2, 3), (-1, 0, 1), ("流出", "平稳", "场外资金流入"), unit="%"),
+    "etf_flow": Zones((-5, -1.5, 1.5, 5), (-2, -1, 0, 1, 2), ("大幅流出", "流出", "平稳", "流入", "大幅流入"),
+                      unit="%", note="顺势"),
+    "cb_premium": Zones((-0.1, 0.1), (-1, 0, 1), ("折价·美国卖压", "无明显溢价", "溢价·美国买盘"), unit="%"),
+    "dxy": Zones((-2, 2), (1, 0, -1), ("美元走弱", "平稳", "美元走强"), unit="%"),
+    "m2": Zones((0, 5), (-1, 0, 1), ("收缩", "温和增长", "宽松"), unit="%"),
+}
+
+# 不按区间、按组合条件打分的子项：分数 -> 含义
+SCORE_NAMES: dict[str, dict[float, str]] = {
+    "cost_lines": {2: "接近底部成本线（CVDD / Balanced）", 1: "低于已实现价格", 0: "已实现价格 1～3 倍", -1: "高于已实现价格 3 倍"},
+    "ma200": {2: "均线上方且均线上行", 1: "均线上方但均线下行", -1: "均线下方但均线上行", -2: "均线下方且均线下行"},
+    "bull_band": {2: "支撑带上方", 0: "支撑带内", -2: "支撑带下方"},
+}
+GENERIC_NAMES = {2: "强烈偏多", 1: "偏多", 0: "中性", -1: "偏空", -2: "强烈偏空"}
+
+
+def tone(score: float) -> int | None:
+    """分数 → 5 档色调（2 / 1 / 0 / -1 / -2），缺数据为 None。"""
+    if score is None or not np.isfinite(score):
+        return None
+    return 2 if score >= 1.5 else 1 if score >= 0.5 else 0 if score > -0.5 else -1 if score > -1.5 else -2
+
+
+def zone_text(key: str, score: float, raw: float = np.nan) -> str:
+    """子项当前所处区间的名称，如「抄底区（<0.45）」；缺数据为「—」。"""
+    t = tone(score)
+    if t is None:
+        return "—"
+    z = ZONES.get(key)
+    if z is not None:
+        if key.startswith("pct_") or raw is None or not np.isfinite(raw):
+            if score not in z.scores:
+                return GENERIC_NAMES[t]
+            i = z.scores.index(score)
+        else:
+            i = z.index(raw)
+        return f"{z.names[i]}（{z.range_texts()[i]}）"
+    return SCORE_NAMES.get(key, {}).get(score) or GENERIC_NAMES[t]
+
+
 COMPONENTS: list[Component] = [
-    *[Component(f"pct_{k}", "C", v, 1.0, k, "最近 4 年分位 <10% +2，10～30% +1，30～70% 0，70～90% -1，>90% -2") for k, v in C_PCT.items()],
-    Component("ahr999", "C", "AHR999", 1.0, "ahr999", "<0.45 +2（抄底区），0.45～1.2 +1（定投区），1.2～2.5 0，2.5～4 -1，>4 -2"),
-    Component("supply_in_profit", "C", "盈利供应占比", 1.0, "supply_in_profit_pct", "<55% +2，55～70% +1，70～90% 0，90～97% -1，≥97% -2"),
+    *[Component(f"pct_{k}", "C", v, 1.0, k, "最近 4 年" + PCT_ZONES.rule()) for k, v in C_PCT.items()],
+    Component("ahr999", "C", "AHR999", 1.0, "ahr999", ZONES["ahr999"].rule()),
+    Component("supply_in_profit", "C", "盈利供应占比", 1.0, "supply_in_profit_pct", ZONES["supply_in_profit"].rule()),
     Component("cost_lines", "C", "价格 vs 成本线", 1.0, "price / realized_price, cvdd, balanced_price",
               "≤ CVDD×1.1 或 ≤ Balanced×1.1 → +2；< 已实现价格 → +1；> 已实现价格 ×3 → -1；否则 0"),
-    Component("pi_cycle", "C", "Pi Cycle", 1.0, "pi_cycle_ratio", "≥0.95 -2（接近触发），0.85～0.95 -1，否则 0"),
+    Component("pi_cycle", "C", "Pi Cycle", 1.0, "pi_cycle_ratio", ZONES["pi_cycle"].rule()),
     Component("halving_phase", "C", "减半周期位置", 1.0, "days_since_halving",
-              "0～365 天 +1，365～850 天 -1（历次顶部在 518～550 天、之后熊市），≥850 天 +1（历次底部在 870～950 天）"),
+              ZONES["halving_phase"].rule() + "；历次顶部在 518～550 天、底部在 870～950 天"),
     Component("mvrv_overlay", "C", "MVRV 减半叠加 v2", 0.5, "mvrv（各轮减半后同月对比）",
-              "当前 MVRV / 以往各轮同月均值 <0.8 +1，>1.2 -1，否则 0"),
+              "当前 MVRV / 以往各轮同月均值：" + ZONES["mvrv_overlay"].rule()),
     Component("ma200", "T", "200 日均线", 1.0, "price, ma_200d",
               "价格在上且均线 20 日上行 +2，在上但下行 +1，在下但上行 -1，在下且下行 -2"),
     Component("bull_band", "T", "牛市支撑带", 1.0, "bull_band_position", "带上方 +2，带内 0，带下方 -2"),
@@ -83,17 +179,17 @@ COMPONENTS: list[Component] = [
               "下一浪方向：将要上涨 +1，将要下跌 -1（如向上推动浪中浪 2 / 浪 4 / B 回调后续看涨）"),
     Component("wave_1d", "S", "波浪位置（日线主计数）", 0.25, "structure 1d", "同上"),
     Component("funding", "F", "资金费率（7 日均，8h）", 1.0, "funding_rate_7d_avg",
-              "≤-0.01% +2，<0 +1，0～0.03% 0，0.03～0.05% -1，>0.05% -2（逆向）"),
-    Component("basis", "F", "季度合约年化基差", 1.0, "basis_quarter_annualized", "<0 +2，0～3% +1，3～12% 0，12～20% -1，>20% -2（逆向）"),
-    Component("oi_change", "F", "持仓量 7 日变化", 0.5, "oi_7d_change_pct", ">+15% -1（杠杆堆积），<-15% +1（去杠杆），否则 0"),
-    Component("fear_greed", "F", "恐惧贪婪指数", 1.0, "fear_greed", "≤20 +2，21～35 +1，36～65 0，66～80 -1，>80 -2（逆向）"),
-    Component("ls_ratio", "F", "全市场多空人数比", 0.5, "global_ls_account_ratio", ">2.5 -1（散户过度看多），<1 +1，否则 0（逆向）"),
-    Component("stablecoin", "F", "稳定币 30 日变化", 0.5, "stablecoin_30d_change_pct", ">+3% +1（场外资金流入），<-2% -1"),
-    Component("cb_premium", "F", "Coinbase 溢价（7 日均）", 0.5, "coinbase_premium_7d_avg", ">+0.1% +1（美国买盘），<-0.1% -1"),
+              ZONES["funding"].rule()),
+    Component("basis", "F", "季度合约年化基差", 1.0, "basis_quarter_annualized", ZONES["basis"].rule()),
+    Component("oi_change", "F", "持仓量 7 日变化", 0.5, "oi_7d_change_pct", ZONES["oi_change"].rule()),
+    Component("fear_greed", "F", "恐惧贪婪指数", 1.0, "fear_greed", ZONES["fear_greed"].rule()),
+    Component("ls_ratio", "F", "全市场多空人数比", 0.5, "global_ls_account_ratio", ZONES["ls_ratio"].rule()),
+    Component("stablecoin", "F", "稳定币 30 日变化", 0.5, "stablecoin_30d_change_pct", ZONES["stablecoin"].rule()),
+    Component("cb_premium", "F", "Coinbase 溢价（7 日均）", 0.5, "coinbase_premium_7d_avg", ZONES["cb_premium"].rule()),
     Component("etf_flow", "F", "现货 ETF 30 日净流入 / 持仓", 1.0, "etf_flow_30d_pct",
-              "≥+5% +2，+1.5～5% +1，-1.5～+1.5% 0，-5～-1.5% -1，≤-5% -2（顺势：资金流入偏多）"),
-    Component("dxy", "F", "美元指数 30 日变化", 0.5, "dxy_30d_change_pct", "<-2% +1，>+2% -1"),
-    Component("m2", "F", "美国 M2 同比", 0.5, "m2_yoy_pct", ">5% +1，<0 -1"),
+              ZONES["etf_flow"].rule()),
+    Component("dxy", "F", "美元指数 30 日变化", 0.5, "dxy_30d_change_pct", ZONES["dxy"].rule()),
+    Component("m2", "F", "美国 M2 同比", 0.5, "m2_yoy_pct", ZONES["m2"].rule()),
 ]
 BY_KEY = {c.key: c for c in COMPONENTS}
 LAYERS = {"C": "周期层", "T": "趋势层", "S": "结构层", "F": "资金情绪层"}
@@ -131,10 +227,10 @@ def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     for k in C_PCT:
         sc[f"pct_{k}"] = pct_score(g(k))
         raw[f"pct_{k}"] = g(k)
-    sc["ahr999"] = _bins(g("ahr999"), [0.45, 1.2, 2.5, 4], [2, 1, 0, -1, -2])
+    sc["ahr999"] = ZONES["ahr999"].score(g("ahr999"))
     raw["ahr999"] = g("ahr999")
     sip = g("supply_in_profit_pct")
-    sc["supply_in_profit"] = _bins(sip, [55, 70, 90, 97], [2, 1, 0, -1, -2])
+    sc["supply_in_profit"] = ZONES["supply_in_profit"].score(sip)
     raw["supply_in_profit"] = sip
     price = g("price")
     rp, cvdd, bal = g("realized_price"), g("cvdd"), g("balanced_price")
@@ -144,13 +240,13 @@ def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     cl[(price <= cvdd * 1.1) | (price <= bal * 1.1)] = 2
     sc["cost_lines"] = cl.where(price.notna() & rp.notna())
     raw["cost_lines"] = price / rp
-    sc["pi_cycle"] = _bins(g("pi_cycle_ratio"), [0.85, 0.95], [0, -1, -2])
+    sc["pi_cycle"] = ZONES["pi_cycle"].score(g("pi_cycle_ratio"))
     raw["pi_cycle"] = g("pi_cycle_ratio")
     dsh = g("days_since_halving")
-    sc["halving_phase"] = _bins(dsh, [365, 850], [1, -1, 1])
+    sc["halving_phase"] = ZONES["halving_phase"].score(dsh)
     raw["halving_phase"] = dsh
     ov = _mvrv_overlay(g("mvrv"))
-    sc["mvrv_overlay"] = _bins(ov, [0.8, 1.2], [1, 0, -1])
+    sc["mvrv_overlay"] = ZONES["mvrv_overlay"].score(ov)
     raw["mvrv_overlay"] = ov
 
     ma = g("ma_200d")
@@ -162,26 +258,25 @@ def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     sc["bull_band"] = g("bull_band_position") * 2
     raw["bull_band"] = g("bull_band_position")
 
-    fr = g("funding_rate_7d_avg") * 100  # 转成 %
-    sc["funding"] = _bins(fr, [-0.01, 0, 0.03, 0.05], [2, 1, 0, -1, -2])
+    sc["funding"] = ZONES["funding"].score(g("funding_rate_7d_avg"))  # 阈值按 %
     raw["funding"] = g("funding_rate_7d_avg")
-    sc["basis"] = _bins(g("basis_quarter_annualized"), [0, 0.03, 0.12, 0.20], [2, 1, 0, -1, -2])
+    sc["basis"] = ZONES["basis"].score(g("basis_quarter_annualized"))
     raw["basis"] = g("basis_quarter_annualized")
-    sc["oi_change"] = _bins(g("oi_7d_change_pct"), [-15, 15], [1, 0, -1])
+    sc["oi_change"] = ZONES["oi_change"].score(g("oi_7d_change_pct"))
     raw["oi_change"] = g("oi_7d_change_pct")
-    sc["fear_greed"] = _bins(g("fear_greed"), [21, 36, 66, 81], [2, 1, 0, -1, -2])
+    sc["fear_greed"] = ZONES["fear_greed"].score(g("fear_greed"))
     raw["fear_greed"] = g("fear_greed")
-    sc["ls_ratio"] = _bins(g("global_ls_account_ratio"), [1, 2.5], [1, 0, -1])
+    sc["ls_ratio"] = ZONES["ls_ratio"].score(g("global_ls_account_ratio"))
     raw["ls_ratio"] = g("global_ls_account_ratio")
-    sc["stablecoin"] = _bins(g("stablecoin_30d_change_pct"), [-2, 3], [-1, 0, 1])
+    sc["stablecoin"] = ZONES["stablecoin"].score(g("stablecoin_30d_change_pct"))
     raw["stablecoin"] = g("stablecoin_30d_change_pct")
-    sc["etf_flow"] = _bins(g("etf_flow_30d_pct"), [-5, -1.5, 1.5, 5], [-2, -1, 0, 1, 2])
+    sc["etf_flow"] = ZONES["etf_flow"].score(g("etf_flow_30d_pct"))
     raw["etf_flow"] = g("etf_flow_30d_pct")
-    sc["cb_premium"] = _bins(g("coinbase_premium_7d_avg"), [-0.1, 0.1], [-1, 0, 1])
+    sc["cb_premium"] = ZONES["cb_premium"].score(g("coinbase_premium_7d_avg"))
     raw["cb_premium"] = g("coinbase_premium_7d_avg")
-    sc["dxy"] = _bins(g("dxy_30d_change_pct"), [-2, 2], [1, 0, -1])
+    sc["dxy"] = ZONES["dxy"].score(g("dxy_30d_change_pct"))
     raw["dxy"] = g("dxy_30d_change_pct")
-    sc["m2"] = _bins(g("m2_yoy_pct"), [0, 5], [-1, 0, 1])
+    sc["m2"] = ZONES["m2"].score(g("m2_yoy_pct"))
     raw["m2"] = g("m2_yoy_pct")
     return pd.DataFrame(sc), pd.DataFrame(raw)
 

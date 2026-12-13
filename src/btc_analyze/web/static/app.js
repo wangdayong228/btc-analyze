@@ -45,6 +45,9 @@
   const pct = (x, signed = true, nd = 0) => (fin(x) ? `${signed && x > 0 ? "+" : ""}${(x * 100).toFixed(nd)}%` : "—");
   const sc = (x) => (fin(x) ? `${x > 0 ? "+" : ""}${x.toFixed(2)}` : "—");
   const signCls = (x) => (fin(x) ? (x > 0 ? "pos" : x < 0 ? "neg" : "") : "");
+  // 子项色调：与 scoring.components.tone 一致（绿 = 偏多 / 低估，红 = 偏空 / 高估）
+  const toneOf = (x) => (!fin(x) ? null : x >= 1.5 ? 2 : x >= 0.5 ? 1 : x > -0.5 ? 0 : x > -1.5 ? -1 : -2);
+  const TONE_NAMES = { 2: "强烈偏多", 1: "偏多", 0: "中性", "-1": "偏空", "-2": "强烈偏空" };
   const dstr = (i) => new Date(S.t0 + i * DAY).toISOString().slice(0, 10);
   const didx = (s) => Math.round((Date.parse(s + "T00:00:00Z") - S.t0) / DAY);
   const stVar = (k) => `var(--st-${k})`;
@@ -482,23 +485,30 @@
     layerRows.push(el("tr", { class: "current" }, el("td", {}, "综合分"), el("td", { class: "num" }, sc(comp)), el("td", { class: "num" }, conclusionOf(comp))));
     const compByKey = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : {};
     const layerCards = S.idx.layers.map((l) => {
+      const count = { 1: 0, 0: 0, "-1": 0 };
       const rows = S.idx.components.filter((c) => c.layer === l.key && H.components[c.key]).map((c) => {
         const v = H.components[c.key][d], vc = compByKey[c.key];
-        return el("tr", {},
-          el("td", {}, c.label),
+        const t = vc && vc.tone !== undefined ? vc.tone : toneOf(v);
+        if (t !== null && c.weight !== 0) count[Math.sign(t)] += 1;
+        const zone = t === null ? el("span", { class: "muted" }, "—")
+          : el("span", { class: `zone z${t < 0 ? "n" : ""}${Math.abs(t)}` }, vc && vc.zone ? vc.zone : TONE_NAMES[t]);
+        return el("tr", { class: c.weight === 0 ? "off" : "" },
+          el("td", { title: c.rule }, c.label),
           el("td", {}, vc ? vc.text : el("span", { class: "muted" }, "—")),
+          el("td", {}, zone),
           el("td", { class: `num ${signCls(v)}` }, fin(v) ? sc(v) : "缺数据"),
           el("td", { class: "num" }, c.weight === 0 ? el("span", { class: "tag", title: "回测无效，只作参考展示" }, "不计分") : c.weight));
       });
       const bullets = view && view.bullets && view.bullets[l.key];
       return el("div", { class: "card" }, el("h2", {}, `${l.name}（${sc(H.layers[l.key][d])}）`),
+        el("p", { class: "hint", style: "margin:0 0 8px" }, `计分子项：偏多 ${count[1]} · 中性 ${count[0]} · 偏空 ${count[-1]}`),
         bullets && bullets.length ? el("ul", { class: "bul" }, bullets.map((b) => el("li", {}, rich(b)))) : null,
-        table(["子项", "当前值", "分数", "权重"], rows, { numCols: [2, 3] }));
+        table(["子项", "当前值", "所处区间", "分数", "权重"], rows, { numCols: [3, 4] }));
     });
     parts.push(el("div", { class: "card" }, el("h2", {}, "各层得分"),
       table(["层", "得分", "权重"], layerRows, { numCols: [1, 2] }),
       view && view.track_record.length ? el("ul", { class: "bul", style: "margin-top:10px" }, view.track_record.map((x) => el("li", {}, rich(x.replace(/^- /, ""))))) : null,
-      el("p", { class: "hint" }, `权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
+      el("p", { class: "hint" }, `颜色只表示该子项自身的偏向（绿 = 偏多 / 低估，红 = 偏空 / 高估，逆向指标已换算好方向），不是买卖建议；鼠标停在子项名上可看完整区间规则。非日报日期只显示按分数的通用档位。权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
     parts.push(el("div", { class: "grid2" }, layerCards));
 
     // 关键位与情景（仅存档日报）

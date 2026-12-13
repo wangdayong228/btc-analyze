@@ -12,7 +12,7 @@ from btc_analyze import forward
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
 from btc_analyze.scoring import ScoreResult, conclusion, load_weights, prob, regime, shortmove
-from btc_analyze.scoring.components import COMPONENTS, LAYERS
+from btc_analyze.scoring.components import COMPONENTS, LAYERS, tone, zone_text
 from btc_analyze.storage import Store, utcnow
 
 log = logging.getLogger(__name__)
@@ -64,18 +64,56 @@ def _raw_text(key: str, r: ScoreResult, date: pd.Timestamp, stale: dict) -> str:
     return txt
 
 
+DOTS = {2: "🟢🟢", 1: "🟢", 0: "⚪", -1: "🔴", -2: "🔴🔴"}
+COLOR_LEGEND = ("颜色：🟢🟢 强烈偏多 / 🟢 偏多 / ⚪ 中性 / 🔴 偏空 / 🔴🔴 强烈偏空。只表示该子项自身的偏向"
+                "（逆向指标已换算好方向，如恐惧越深越绿），不是买卖建议；结论看各层加权后的周期状态。"
+                "各子项的完整区间见文末附录。")
+
+
+def _zone(key: str, r: ScoreResult, d: pd.Timestamp) -> tuple[str, int | None]:
+    """子项当前所处区间（带颜色标记）和色调。"""
+    v = r.components.at[d, key]
+    raw = r.raw[key].get(d, np.nan) if key in r.raw else np.nan
+    t = tone(v)
+    return ("—" if t is None else f"{DOTS[t]} {zone_text(key, v, raw)}"), t
+
+
 def _component_table(layer: str, r: ScoreResult, stale: dict) -> list[str]:
     d = r.date
     cw = load_weights()[0]
-    rows = ["| 子项 | 当前 | 分数 | 权重 |", "|---|---|---|---|"]
+    rows = ["| 子项 | 当前值 | 所处区间 | 分数 | 权重 |", "|---|---|---|---|---|"]
+    count = {1: 0, 0: 0, -1: 0}
+    off = 0
     for c in COMPONENTS:
         if c.layer != layer or c.key not in r.components:
             continue
         v = r.components.at[d, c.key]
         w = cw.get(c.key, c.weight)
+        zone, t = _zone(c.key, r, d)
+        if t is not None:
+            if w == 0:
+                off += 1
+            else:
+                count[int(np.sign(t))] += 1
         wtxt = "不计分（回测无效）" if w == 0 else f"{w:g}"
-        rows.append(f"| {c.label} | {_raw_text(c.key, r, d, stale)} | {_sc(v) if np.isfinite(v) else '缺数据'} | {wtxt} |")
-    return rows
+        rows.append(f"| {c.label} | {_raw_text(c.key, r, d, stale)} | {zone} | {_sc(v) if np.isfinite(v) else '缺数据'} | {wtxt} |")
+    head = f"计分子项：🟢 偏多 {count[1]} · ⚪ 中性 {count[0]} · 🔴 偏空 {count[-1]}" + (f"（另有 {off} 项不计分，只作参考）" if off else "")
+    return [head, ""] + rows
+
+
+def _appendix() -> list[str]:
+    cw = load_weights()[0]
+    md = ["## 附录：子项判读规则", "",
+          "分数范围 -2 ～ +2，正 = 偏多 / 低估，负 = 偏空 / 高估；「逆向」指标数值越极端越反着看（如资金费率越高越偏空）。"
+          "区间名称沿用社区惯例（如 AHR999 的抄底区、定投区），不是操作建议。", ""]
+    for l, name in LAYERS.items():
+        md += [f"**{name}**", "", "| 子项 | 规则 | 权重 |", "|---|---|---|"]
+        for c in COMPONENTS:
+            if c.layer == l:
+                w = cw.get(c.key, c.weight)
+                md.append(f"| {c.label} | {c.rule} | {'不计分' if w == 0 else f'{w:g}'} |")
+        md.append("")
+    return md
 
 
 def _stale(store: Store, date: pd.Timestamp) -> dict:
@@ -330,7 +368,9 @@ def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float
         if c.key not in r.components:
             continue
         v = r.components.at[d, c.key]
+        raw = r.raw[c.key].get(d, np.nan) if c.key in r.raw else np.nan
         comps.append({"key": c.key, "layer": c.layer, "label": c.label, "text": _raw_text(c.key, r, d, stale),
+                      "zone": zone_text(c.key, v, raw), "tone": tone(v),
                       "score": None if not np.isfinite(v) else float(v), "weight": float(cw.get(c.key, c.weight))})
     kl = r.structure.get("key_levels", {})
     lv = lambda c: {"price": float(c["price"]), "distance_pct": float(c["distance_pct"]),  # noqa: E731
@@ -383,6 +423,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md.append("---")
     md.append("")
     md.append("以下为明细。")
+    md.append("")
+    md.append(COLOR_LEGEND)
     md.append("")
 
     # 1. 周期层
@@ -493,6 +535,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         md.append("---")
         md.append("数据滞后（最新值早于报告日 2 天以上，已沿用最近值）：" + "、".join(f"{META.get(k, ('', k))[1]}（{v:%m-%d}）" for k, v in sorted(stale.items())))
         md.append("")
+    md += _appendix()
     md.append("*本报告由规则自动生成，用于记录与复盘，不构成投资建议。*")
     text = "\n".join(md)
 

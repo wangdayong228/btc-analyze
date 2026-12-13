@@ -168,10 +168,18 @@ td.muted, span.muted { color: var(--text-secondary); }
 details summary { cursor: pointer; color: var(--text-secondary); }
 pre.md { white-space: pre-wrap; font-size: 12px; line-height: 1.55; background: var(--page); padding: 12px; border-radius: 8px; overflow-x: auto; }
 .levels td:first-child { font-weight: 600; width: 36px; }
+.zone { display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 12px; }
+.zone.z2 { background: color-mix(in srgb, var(--risk-low) 34%, transparent); }
+.zone.z1 { background: color-mix(in srgb, var(--risk-low) 15%, transparent); }
+.zone.z0 { background: var(--hover); color: var(--text-secondary); }
+.zone.zn1 { background: color-mix(in srgb, var(--risk-high) 15%, transparent); }
+.zone.zn2 { background: color-mix(in srgb, var(--risk-high) 34%, transparent); }
+tr.off .zone { opacity: 0.5; }
 .tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; }
 
 @media (forced-colors: active) {
   .swatch, .dot { forced-color-adjust: none; border: 1px solid CanvasText; }
+  .zone { border: 1px solid CanvasText; }
 }
 
 @media (max-width: 600px) { .top { position: static; } .viz-root { padding: 0 12px 24px; } }
