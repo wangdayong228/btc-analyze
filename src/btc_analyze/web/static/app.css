@@ -212,3 +212,14 @@ tr.off .zone { opacity: 0.5; }
 .decomp .strong { fill: var(--text-primary); font-weight: 600; }
 .decomp .bar-pos { fill: var(--risk-low); }
 .decomp .bar-neg { fill: var(--risk-high); }
+
+/* 术语：虚线下划线，悬停 / 聚焦 / 点击弹出解释 */
+.term { border-bottom: 1px dotted currentColor; cursor: help; }
+.term:hover, .term:focus-visible { color: var(--series-1); border-bottom-style: solid; outline: none; }
+.term-pop {
+  position: fixed; z-index: 50; padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-1); color: var(--text-primary); border: 1px solid var(--border);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18); font-size: 12.5px; line-height: 1.6; font-weight: 400; text-align: left; white-space: normal;
+}
+.term-pop p { margin: 6px 0 0; }
+.term-pop .lbl { color: var(--text-secondary); }

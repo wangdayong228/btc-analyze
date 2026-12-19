@@ -18,6 +18,7 @@ import pandas as pd
 
 from btc_analyze import config, forward
 from btc_analyze.backtest import EVAL_START
+from btc_analyze.glossary import GLOSSARY
 from btc_analyze.scoring import CONCLUSIONS, CONF_REASONS, CONF_SIDE, load_indicators, load_weights, prob, regime
 from btc_analyze.scoring.components import COMPONENTS, LAYERS
 from btc_analyze.storage import Store, utcnow
@@ -97,6 +98,7 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
         "prob": {"horizons": list(prob.HORIZONS), "lam": prob.LAM, "min_train": prob.MIN_TRAIN, "edge": prob.EDGE,
                  "backtest": {str(k): v for k, v in prob.BACKTEST.items()}},
     }
+    index["glossary"] = GLOSSARY
     fc = forward.load(store)
     index["forward"] = {
         "min_eff": forward.MIN_EFF, "on_time_hours": forward.ON_TIME_HOURS,

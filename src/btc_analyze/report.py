@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from btc_analyze import forward
+from btc_analyze.glossary import GLOSSARY
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
 from btc_analyze.scoring import (
@@ -102,6 +103,12 @@ def _component_table(layer: str, r: ScoreResult, stale: dict) -> list[str]:
         rows.append(f"| {c.label} | {_raw_text(c.key, r, d, stale)} | {zone} | {_sc(v) if np.isfinite(v) else '缺数据'} | {wtxt} |")
     head = f"计分子项：🟢 偏多 {count[1]} · ⚪ 中性 {count[0]} · 🔴 偏空 {count[-1]}" + (f"（另有 {off} 项不计分，只作参考）" if off else "")
     return [head, ""] + rows
+
+
+def _glossary() -> list[str]:
+    md = ["## 附录：术语表", "", "| 术语 | 是什么 | 怎么用 |", "|---|---|---|"]
+    md += [f"| {g['term']} | {g['what']} | {g['use']} |" for g in GLOSSARY]
+    return md + [""]
 
 
 def _appendix() -> list[str]:
@@ -263,7 +270,8 @@ def _tilt90(x: dict) -> str:
 LAYER_SHORT = {"C": "周期", "T": "趋势", "S": "结构", "F": "资金情绪"}
 # 读数约定（网页 app.js 的 READING 与此一致）
 READING = ("读数约定：带 +/- 号的百分数是涨跌幅（如 -2.6%）；不带符号的百分数是概率或占比"
-           "（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。")
+           "（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。"
+           "技能分、IC 等术语的含义和用法见文末「附录：术语表」。")
 
 
 def contributions(row: pd.Series, lw: dict) -> dict:
@@ -723,6 +731,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         md.append("数据滞后（最新值早于报告日 2 天以上，已沿用最近值）：" + "、".join(f"{META.get(k, ('', k))[1]}（{v:%m-%d}）" for k, v in sorted(stale.items())))
         md.append("")
     md += _appendix()
+    md += _glossary()
     md.append("*本报告由规则自动生成，用于记录与复盘，不构成投资建议。*")
     text = "\n".join(md)
 

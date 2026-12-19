@@ -92,7 +92,7 @@
   // 子项色调：与 scoring.components.tone 一致（绿 = 偏多 / 低估，红 = 偏空 / 高估）
   const toneOf = (x) => (!fin(x) ? null : x >= 1.5 ? 2 : x >= 0.5 ? 1 : x > -0.5 ? 0 : x > -1.5 ? -1 : -2);
   // 读数约定（与 report.py 的 READING 一致）
-  const READING = "读数约定：带 +/- 号的百分数是涨跌幅（如 -2.6%）；不带符号的百分数是概率或占比（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。";
+  const READING = "读数约定：带 +/- 号的百分数是涨跌幅（如 -2.6%）；不带符号的百分数是概率或占比（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。带虚线的术语（如技能分）可悬停或点击查看解释。";
   const TONE_NAMES = { 2: "强烈偏多", 1: "偏多", 0: "中性", "-1": "偏空", "-2": "强烈偏空" };
   const dstr = (i) => new Date(S.t0 + i * DAY).toISOString().slice(0, 10);
   const didx = (s) => Math.round((Date.parse(s + "T00:00:00Z") - S.t0) / DAY);
@@ -238,6 +238,115 @@
 
   // 还没有到期时：最早一条哪天记的、哪天到期（与 forward._due_text 一致）
   const dueText = (x) => (x.nextDue ? `还没有到期：最早一条（${dstr(didx(x.nextDue) - x.h).slice(5)} 记的）${x.nextDue} 到期` : "—");
+
+  // ---------- 术语气泡 ----------
+  // 术语表来自 index.json 的 glossary（btc_analyze/glossary.py）。每张卡片里每个术语只标第一次出现，
+  // 日报全文里按小节各标一次，免得满屏虚线。悬停 / 键盘聚焦时显示，点击（触屏轻点）固定，再点、点别处或 Esc 关闭。
+  let TERM_RE = null;
+  function termRegex() {
+    if (TERM_RE !== null) return TERM_RE;
+    const of = new Map();
+    ((S.idx && S.idx.glossary) || []).forEach((t, i) => t.aliases.forEach((a) => of.set(a, i)));
+    S.termOf = of;
+    const alts = [...of.keys()].sort((a, b) => b.length - a.length).map((a) => {
+      const e = a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return /^[A-Za-z]/.test(a) ? `(?<![A-Za-z])${e}(?![A-Za-z])` : e; // 英文术语按整词匹配
+    });
+    TERM_RE = alts.length ? new RegExp(alts.join("|"), "g") : false;
+    return TERM_RE;
+  }
+  function annotateTerms(root) {
+    const re = termRegex();
+    if (!re) return;
+    const SKIP = "button,select,option,input,textarea,svg,summary,.term,.term-pop";
+    for (const scope of root.querySelectorAll(".card, .tile, .banner")) {
+      if (scope.parentElement && scope.parentElement.closest(".card, .tile")) continue; // 只处理最外层
+      const seen = new Set(), texts = [];
+      const walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        if (n.nodeType === 1) {
+          if (/^H[2-4]$/.test(n.tagName) && n.parentElement.classList.contains("md-body")) texts.push(null); // 日报全文：每个小节重新计
+        } else if (n.nodeValue.trim() && !n.parentElement.closest(SKIP)) texts.push(n);
+      }
+      for (const n of texts) {
+        if (n === null) { seen.clear(); continue; }
+        const t = n.nodeValue, f = document.createDocumentFragment();
+        let last = 0, hit = false, m;
+        re.lastIndex = 0;
+        while ((m = re.exec(t))) {
+          const i = S.termOf.get(m[0]);
+          if (seen.has(i)) continue;
+          seen.add(i); hit = true;
+          if (m.index > last) f.append(t.slice(last, m.index));
+          f.append(el("span", { class: "term", tabindex: "0", role: "button", "data-term": i, "aria-label": `${m[0]}（查看解释）` }, m[0]));
+          last = m.index + m[0].length;
+        }
+        if (!hit) continue;
+        if (last < t.length) f.append(t.slice(last));
+        n.replaceWith(f);
+      }
+    }
+  }
+  const POP = { el: null, for: null, pinned: false };
+  function showTerm(span, pinned) {
+    const t = (S.idx.glossary || [])[+span.dataset.term];
+    if (!t) return;
+    if (!POP.el) {
+      POP.el = el("div", { class: "term-pop", role: "tooltip", id: "term-pop", hidden: true });
+      document.querySelector(".viz-root").append(POP.el);
+    }
+    const pop = POP.el;
+    if (POP.for && POP.for !== span) POP.for.removeAttribute("aria-describedby");
+    pop.replaceChildren(el("strong", {}, t.term), el("p", {}, t.what), el("p", {}, el("span", { class: "lbl" }, "怎么用："), t.use));
+    // 放在术语下方，放不下就放上方；左右不出屏（用 clientWidth：页面横向溢出时 innerWidth 会比可见宽度大）
+    const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight, m = 8;
+    pop.style.maxWidth = `${Math.min(360, vw - 2 * m)}px`;
+    pop.hidden = false;
+    Object.assign(POP, { for: span, pinned });
+    span.setAttribute("aria-describedby", "term-pop");
+    const r = span.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    let top = r.bottom + 6;
+    if (top + h > vh - m && r.top - 6 - h > m) top = r.top - 6 - h;
+    pop.style.left = `${Math.min(Math.max(m, r.left), vw - w - m)}px`;
+    pop.style.top = `${top}px`;
+  }
+  function hideTerm() {
+    if (!POP.el || POP.el.hidden) return;
+    POP.el.hidden = true;
+    if (POP.for) POP.for.removeAttribute("aria-describedby");
+    Object.assign(POP, { for: null, pinned: false });
+  }
+  function bindTerms() {
+    const inPop = (x) => x && POP.el && POP.el.contains(x);
+    document.addEventListener("mouseover", (e) => {
+      const s = e.target.closest && e.target.closest(".term");
+      if (s && !POP.pinned) showTerm(s, false);
+    });
+    document.addEventListener("mouseout", (e) => {
+      if (POP.pinned || !POP.for) return;
+      const from = e.target.closest && (e.target.closest(".term") || (inPop(e.target) ? POP.el : null));
+      const to = e.relatedTarget;
+      if (from && !(to && (POP.for.contains(to) || inPop(to)))) hideTerm();
+    });
+    document.addEventListener("click", (e) => {
+      const s = e.target.closest && e.target.closest(".term");
+      if (s) {
+        if (POP.for === s && POP.pinned) hideTerm(); else showTerm(s, true);
+        e.preventDefault();
+      } else if (!inPop(e.target)) hideTerm();
+    });
+    document.addEventListener("focusin", (e) => { if (e.target.classList && e.target.classList.contains("term") && !POP.pinned) showTerm(e.target, false); });
+    document.addEventListener("focusout", (e) => { if (e.target === POP.for && !POP.pinned) hideTerm(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") hideTerm();
+      else if ((e.key === "Enter" || e.key === " ") && e.target.classList && e.target.classList.contains("term")) {
+        if (POP.for === e.target && POP.pinned) hideTerm(); else showTerm(e.target, true);
+        e.preventDefault();
+      }
+    });
+    window.addEventListener("scroll", hideTerm, { passive: true, capture: true });
+    window.addEventListener("resize", hideTerm);
+  }
 
   // ---------- 预计算 ----------
   // 前向验证：只用所选日期当天已经揭晓的预测（与 forward.evaluate 同口径）
@@ -833,7 +942,9 @@
         el("details", { style: "margin-top:12px" }, el("summary", {}, "Markdown 源码"), el("pre", { class: "md" }, rep.markdown)))));
     }
 
+    hideTerm();
     app.replaceChildren(...parts);
+    annotateTerms(app);
     drawChart();
   }
   const stName = stateName;
@@ -1043,6 +1154,7 @@
     $("#updated").textContent = `数据截至 ${S.idx.end}（UTC）· 导出于 ${S.idx.generated_at}`;
   }
   function bindOnce() {
+    bindTerms();
     $("#date").addEventListener("change", (e) => { if (e.target.value) select(didx(e.target.value)); });
     $("#prev").addEventListener("click", () => select(S.sel - 1));
     $("#next").addEventListener("click", () => select(S.sel + 1));
