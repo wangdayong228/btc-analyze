@@ -7,7 +7,8 @@
 信号（事先固定，不再调整）：
 - 短线动能 mom：日线 RSI 14、在 30 天高低区间的位置、近 14 天涨跌、偏离 50 日 EMA，各自在最近 3 年里的分位，取平均；
 - 多空拥挤 crowd：全市场多空人数比、大户多空持仓比，各自在最近 1 年里的分位，取平均。
-两者都在 0～1 之间，按 1/3、2/3 分三档。回测里动能越强、拥挤越低，之后越容易涨。
+两者都在 0～1 之间，按 0.2 / 0.4 / 0.6 / 0.8 分五档（很低 ↓↓、低 ↓、中、高 ↑、很高 ↑↑）。回测里动能越强、拥挤越低，之后越容易涨。
+五档是 2026-12-19 从三档细分来的，只改展示和分档统计；转正 / 撤下规则看 IC，与分档无关。
 
 为什么不给概率：把信号用逻辑回归换算成 7 / 14 天上涨概率后，逐日样本外的 Brier 技能分约为 0（概率只在基准率
 ±2 个百分点内摆动）。信号的价值在排序和两端分档上，所以前向验证看秩相关（IC）和各档的上涨比例，不看概率。
@@ -22,19 +23,23 @@ import pandas as pd
 SHADOW_H = (7, 14)
 SIGNALS = {"mom": "短线动能", "crowd": "多空拥挤"}
 SIGN = {"mom": 1, "crowd": -1}           # 回测中的方向：mom 越高越涨，crowd 越高越跌
-LABELS = {"mom": ("弱", "中", "强"), "crowd": ("不拥挤", "中性", "拥挤")}
-CUTS = (1 / 3, 2 / 3)
-# 各档的偏向（报告颜色）：回测里上涨比例明显高于 / 低于基准的档为 +1 / -1，其余为 0
-TONE = {"mom": (0, 0, 1), "crowd": (1, 0, -1)}
+LABELS = {"mom": ("很弱", "弱", "中", "强", "很强"), "crowd": ("很不拥挤", "不拥挤", "中性", "拥挤", "很拥挤")}
+CUTS = (0.2, 0.4, 0.6, 0.8)
+ARROWS = ("↓↓", "↓", "", "↑", "↑↑")  # 信号高低（与颜色无关）
+# 各档的偏向（报告颜色）：回测里该档 7 / 14 天后上涨占比平均比基准高 / 低 5 个百分点以上的档为 +1 / -1，
+# 并且只认回测的方向（SIGN），从着色的档往更极端一侧延伸（多空拥挤的「很拥挤」只低 4 个百分点，随「拥挤」记为 -1）。
+# 两端优势只有 5～15 个百分点，颜色最多到 ±1，不用强烈偏多 / 偏空。
+TONE = {"mom": (0, 0, 0, 0, 1), "crowd": (1, 0, 0, -1, -1)}
+N_TIERS = len(CUTS) + 1
 BLOCK = 30
 RECENT = pd.Timestamp("2022-10-01")      # 回测里单独看的近期段
 
-# 回测第 14 节（2026-12-13，全样本）：IC、各档 h 天后上涨比例、全部日子的上涨比例；日报引用
+# 回测第 14 节（全样本）：IC 与全部日子的上涨占比为 2026-12-13 的结果；各档 h 天后上涨占比为 2026-12-19 按五档重算。日报引用
 BACKTEST = {
-    ("mom", 7): {"ic": 0.101, "up": (0.50, 0.49, 0.58), "base": 0.52},
-    ("mom", 14): {"ic": 0.141, "up": (0.51, 0.49, 0.60), "base": 0.53},
-    ("crowd", 7): {"ic": -0.099, "up": (0.58, 0.53, 0.47), "base": 0.52},
-    ("crowd", 14): {"ic": -0.167, "up": (0.60, 0.54, 0.42), "base": 0.51},
+    ("mom", 7): {"ic": 0.101, "up": (0.50, 0.50, 0.47, 0.53, 0.63), "base": 0.52},
+    ("mom", 14): {"ic": 0.141, "up": (0.48, 0.54, 0.49, 0.51, 0.68), "base": 0.53},
+    ("crowd", 7): {"ic": -0.099, "up": (0.60, 0.53, 0.55, 0.46, 0.50), "base": 0.52},
+    ("crowd", 14): {"ic": -0.167, "up": (0.63, 0.59, 0.53, 0.42, 0.45), "base": 0.51},
 }
 
 def _rsi(close: pd.Series, n: int = 14) -> pd.Series:
@@ -66,10 +71,11 @@ def features(ohlc: pd.DataFrame, ind: pd.DataFrame) -> pd.DataFrame:
 
 
 def tier(v: float | pd.Series):
-    """0 / 1 / 2 档（低 / 中 / 高）；缺值为 NaN。"""
+    """0～4 档（很低 / 低 / 中 / 高 / 很高）；缺值为 NaN。"""
+    # 先舍到 9 位小数：分位均值常落在边界上（如 0.8 / 4 算出 0.19999999999999998），不能因浮点误差掉进下一档
     if isinstance(v, pd.Series):
-        return pd.Series(np.digitize(v, CUTS), index=v.index).where(v.notna())
-    return np.nan if v is None or not np.isfinite(v) else int(np.digitize(v, CUTS))
+        return pd.Series(np.digitize(v.round(9), CUTS), index=v.index).where(v.notna())
+    return np.nan if v is None or not np.isfinite(v) else int(np.digitize(round(v, 9), CUTS))
 
 
 def label(sig: str, v: float | None) -> str:
@@ -82,6 +88,11 @@ def tone(sig: str, v: float | None) -> int | None:
     return None if not np.isfinite(t) else TONE[sig][int(t)]
 
 
+def arrow(v: float | None) -> str:
+    t = tier(v)
+    return "" if not np.isfinite(t) else ARROWS[int(t)]
+
+
 def up_target(close: pd.Series, h: int) -> pd.Series:
     """收盘 d + h 天 > d 天为 1；未走完的日子为 NaN。"""
     nxt = close.shift(-h)
@@ -89,7 +100,7 @@ def up_target(close: pd.Series, h: int) -> pd.Series:
 
 
 def stats(x: pd.Series, close: pd.Series, h: int) -> dict:
-    """信号 x 与未来 h 天的关系：秩相关（含块自助 90% 区间）与三档各自的上涨比例。"""
+    """信号 x 与未来 h 天的关系：秩相关（含块自助 90% 区间）与各档的上涨占比。"""
     from btc_analyze.backtest import bootstrap_ic, rank_ic  # 避免循环导入（backtest 也引用本模块）
     r = np.log(close.shift(-h) / close).reindex(x.index)
     y = up_target(close, h).reindex(x.index)
@@ -98,23 +109,23 @@ def stats(x: pd.Series, close: pd.Series, h: int) -> dict:
     t = tier(x)
     lo, hi = bootstrap_ic(x, r, BLOCK) if len(x) >= 2 * BLOCK else (np.nan, np.nan)
     return {"n": int(len(x)), "ic": rank_ic(x, r) if len(x) >= 60 else np.nan, "ci": (lo, hi),
-            "up": tuple(float(y[t == i].mean()) if (t == i).any() else np.nan for i in range(3)),
-            "cnt": tuple(int((t == i).sum()) for i in range(3)), "up_all": float(y.mean()) if len(y) else np.nan}
+            "up": tuple(float(y[t == i].mean()) if (t == i).any() else np.nan for i in range(N_TIERS)),
+            "cnt": tuple(int((t == i).sum()) for i in range(N_TIERS)), "up_all": float(y.mean()) if len(y) else np.nan}
 
 
 def backtest_section(ohlc: pd.DataFrame, ind: pd.DataFrame) -> list[str]:
     """回测第 14 节：两个信号的全样本与近期段表现。"""
     f = features(ohlc, ind)
     c = ohlc["close"]
-    md = ["| 信号 | 期限 | 区间 | 天数 | IC（90% 区间） | 低档 → 上涨 | 中档 → 上涨 | 高档 → 上涨 | 全部上涨 |",
-          "|---|---|---|---|---|---|---|---|---|"]
+    md = ["| 信号 | 期限 | 区间 | 天数 | IC（90% 区间） | 各档 h 天后上涨占比（天数） | 全部日子上涨占比 |",
+          "|---|---|---|---|---|---|---|"]
     for sig, name in SIGNALS.items():
         x = f[sig].dropna()
         for h in SHADOW_H:
             for lab, xx in ((f"{x.index.min():%Y-%m} 起", x), (f"{RECENT:%Y-%m} 起", x[x.index >= RECENT])):
                 s = stats(xx, c, h)
                 lo, hi = s["ci"]
-                ups = " | ".join(f"{LABELS[sig][i]} {s['up'][i]:.0%}（{s['cnt'][i]}）" for i in range(3))
+                ups = " / ".join(f"{LABELS[sig][i]} {s['up'][i]:.0%}（{s['cnt'][i]}）" for i in range(N_TIERS))
                 md.append(f"| {name} | {h} 天 | {lab} | {s['n']} | {s['ic']:+.3f}（[{lo:+.2f}, {hi:+.2f}]） | {ups} | {s['up_all']:.0%} |")
     return md
 

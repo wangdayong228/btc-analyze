@@ -91,6 +91,8 @@
   const signCls = (x) => (fin(x) ? (x > 0 ? "pos" : x < 0 ? "neg" : "") : "");
   // 子项色调：与 scoring.components.tone 一致（绿 = 偏多 / 低估，红 = 偏空 / 高估）
   const toneOf = (x) => (!fin(x) ? null : x >= 1.5 ? 2 : x >= 0.5 ? 1 : x > -0.5 ? 0 : x > -1.5 ? -1 : -2);
+  // 读数约定（与 report.py 的 READING 一致）
+  const READING = "读数约定：带 +/- 号的百分数是涨跌幅（如 -2.6%）；不带符号的百分数是概率或占比（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。";
   const TONE_NAMES = { 2: "强烈偏多", 1: "偏多", 0: "中性", "-1": "偏空", "-2": "强烈偏空" };
   const dstr = (i) => new Date(S.t0 + i * DAY).toISOString().slice(0, 10);
   const didx = (s) => Math.round((Date.parse(s + "T00:00:00Z") - S.t0) / DAY);
@@ -229,10 +231,13 @@
   function probTilt(pr) {
     const bt = S.idx.prob.backtest[String(pr.h)], e = S.idx.prob.edge, dlt = pr.p - pr.base;
     if (!bt) return null;
-    if (dlt >= e) return `${pr.h} 天上涨概率比基准高 ${(dlt * 100).toFixed(0)} 个百分点：回测中这类日子之后实际上涨 ${pct(bt.high, false)}（同期全部日子 ${pct(bt.base, false)}）。`;
-    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 7 段这样的行情。`;
+    if (dlt >= e) return `${pr.h} 天上涨概率比基准高 ${(dlt * 100).toFixed(0)} 个百分点：回测中这类日子之后实际上涨占比 ${pct(bt.high, false)}（同期全部日子 ${pct(bt.base, false)}）。`;
+    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨占比只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 7 段这样的行情。`;
     return `${pr.h} 天上涨概率与基准相差不到 ${(e * 100).toFixed(0)} 个百分点：没有明显的方向倾向。`;
   }
+
+  // 还没有到期时：最早一条哪天记的、哪天到期（与 forward._due_text 一致）
+  const dueText = (x) => (x.nextDue ? `还没有到期：最早一条（${dstr(didx(x.nextDue) - x.h).slice(5)} 记的）${x.nextDue} 到期` : "—");
 
   // ---------- 预计算 ----------
   // 前向验证：只用所选日期当天已经揭晓的预测（与 forward.evaluate 同口径）
@@ -261,7 +266,11 @@
       }
       return row;
     });
-    return { first: recs[0].date, days: days.size, late: late.size, hs };
+    // 讲解用的例子：最长期限里最早一条按时的预测（与 forward.evaluate 的 example 一致）
+    const hx = Math.max(...S.idx.prob.horizons), ex0 = recs.find((r) => r.h === hx && r.onTime);
+    const example = ex0 && fin(S.hist.price[ex0.i]) ? { h: hx, date: ex0.date, p: ex0.p, close: S.hist.price[ex0.i], due: dstr(ex0.i + hx),
+      closeDue: ex0.i + hx <= d && fin(S.hist.price[ex0.i + hx]) ? S.hist.price[ex0.i + hx] : null } : null;
+    return { first: recs[0].date, days: days.size, late: late.size, hs, example };
   }
 
   // 深跌概率的前向成绩（与 forward.evaluate_dd 一致）：发生 = 之后 h 天收盘最低点比当天低 thr 以上
@@ -494,11 +503,11 @@
     const lv = confLevel(C, T, Sl), side = S.idx.confidence.side, bullish = comp >= side;
     const cs = confStats(d, bullish).filter((x) => x.days);
     const items = cs.map((x) => `${x.lv === lv ? "**" : ""}${x.lv} ${pct(x.up, false)}（${x.episodes} 段）${x.lv === lv ? "**" : ""}`);
-    let txt = `置信度 **${lv}**（${S.idx.confidence.reasons[lv]}）。截至该日，综合分${bullish ? " ≥ " : " < "}+${side} 的日子 90 天后上涨比例按置信度：${items.join(" / ")}。`;
+    let txt = `置信度 **${lv}**（${S.idx.confidence.reasons[lv]}）。截至该日，综合分${bullish ? " ≥ " : " < "}+${side} 的日子 90 天后上涨占比按置信度：${items.join(" / ")}。`;
     const mine = cs.find((x) => x.lv === lv);
     if (p90 && mine && fin(mine.up) && Math.abs(mine.up - p90.p) >= S.idx.prob.edge) {
       const gap = mine.up - p90.p;
-      txt += `同类日子的实际上涨比例比该日的概率（${pct(p90.p, false)}）${gap < 0 ? "低" : "高"} ${Math.abs(gap * 100).toFixed(0)} 个百分点，概率可能偏${gap < 0 ? "乐观" : "悲观"}。`;
+      txt += `同类日子的实际上涨占比比该日的概率（${pct(p90.p, false)}）${gap < 0 ? "低" : "高"} ${Math.abs(gap * 100).toFixed(0)} 个百分点，概率可能偏${gap < 0 ? "乐观" : "悲观"}。`;
     }
     return el("div", { class: "card" },
       el("h2", {}, "综合分拆解"),
@@ -514,48 +523,60 @@
     return el("div", { class: "table-wrap" }, t);
   }
 
-  // 各档阈值与偏向，与 scoring/shortpos.py 的 CUTS、TONE 一致。箭头表示信号高低（↑ 高档、↓ 低档），颜色表示偏多 / 偏空
+  // 档位、箭头、偏向都由日报（scoring/shortpos.py）算好放进 view.shortpos；箭头表示信号高低，颜色表示偏多 / 偏空。
+  // 2026-12-19 之前的存档日报是三档（1/3、2/3），没有 tier / arrow 字段，按三档补箭头。
   const SHORTPOS_HOW = {
-    mom: "≥ 67% 强↑ 偏多；< 33% 弱↓、中间为中，都无明显倾向",
-    crowd: "≥ 67% 拥挤↑ 偏空；< 33% 不拥挤↓ 偏多；中间为中性",
+    5: { mom: "分位 ≥ 80% 很强↑↑ 偏多；其余四档都接近基准，无明显倾向",
+      crowd: "分位 < 20% 很不拥挤↓↓ 偏多；≥ 60% 拥挤↑ / 很拥挤↑↑ 偏空；中间无明显倾向" },
+    3: { mom: "≥ 67% 强↑ 偏多；< 33% 弱↓、中间为中，都无明显倾向", crowd: "≥ 67% 拥挤↑ 偏空；< 33% 不拥挤↓ 偏多；中间为中性" },
   };
-  const shortposTier = (v) => (!fin(v) ? null : v >= 2 / 3 ? 2 : v >= 1 / 3 ? 1 : 0);
+  const shortposArrow = (x) => (x.arrow != null ? x.arrow : !fin(x.value) ? "" : x.value >= 2 / 3 ? "↑" : x.value < 1 / 3 ? "↓" : "");
   // 短线位置（试用）：当天两个信号的档位 + 7 / 14 天前存档档位的到期回看（数据来自存档日报 view.shortpos）
   function shortposCard(sp) {
     const zoneOf = (x) => {
-      const t = shortposTier(x.value);
-      if (x.tone == null || t == null) return el("span", { class: "muted" }, "—");
-      return el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}`, title: `${t === 2 ? "高档" : t === 0 ? "低档" : "中档"}；${TONE_NAMES[x.tone]}` },
-        x.label + (t === 2 ? "↑" : t === 0 ? "↓" : ""));
+      if (x.tone == null || !fin(x.value)) return el("span", { class: "muted" }, "—");
+      return el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}`, title: `分位 ${Math.floor(+(x.value * 100).toFixed(6))}%；${x.tone ? TONE_NAMES[x.tone] : "无明显倾向"}` },
+        x.label + shortposArrow(x));
     };
     const rows = sp.signals.map((x) => {
       const bt = (h) => {
         const b = (x.backtest || []).find((y) => y.h === h);
-        return b ? `${pct(b.up, false)}（全部 ${pct(b.base, false)}）` : "—";
+        return b ? `${pct(b.up, false)}（全部日子 ${pct(b.base, false)}）` : "—";
       };
-      return el("tr", {}, el("td", { class: "nowrap" }, x.name), el("td", { class: "num" }, pct(x.value, false)), el("td", { class: "nowrap" }, zoneOf(x)),
-        el("td", { class: "muted" }, SHORTPOS_HOW[x.key] || ""), el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
+      return el("tr", {}, el("td", { class: "nowrap" }, x.name), el("td", { class: "num" }, fin(x.value) ? `${Math.floor(+(x.value * 100).toFixed(6))}%` : "—"), el("td", { class: "nowrap" }, zoneOf(x)),
+        el("td", { class: "muted" }, SHORTPOS_HOW[sp.tiers === 5 ? 5 : 3][x.key] || ""), el("td", { class: "num" }, bt(7)), el("td", { class: "num" }, bt(14)));
     });
     const kids = [el("h2", {}, "短线位置 ", el("span", { class: "tag", title: "回测有效，前向验证进行中" }, "试用，未经前向验证")),
-      table(["信号", "当前分位", "档位", "怎么看", "回测：该档之后 7 天上涨", "该档之后 14 天上涨"], rows, { numCols: [1, 4, 5] })];
+      table(["信号", "当前分位", "档位", "怎么看", "回测：该档 7 天后上涨占比", "该档 14 天后上涨占比"], rows, { numCols: [1, 4, 5] })];
     if (sp.lookback.length) {
-      const back = sp.lookback.map((b) => el("tr", {},
-        el("td", { class: "nowrap" }, `${b.h} 天前（${b.date.slice(5)}）`),
-        ...b.signals.map((x) => el("td", { class: "nowrap" }, zoneOf(x))),
-        el("td", { class: `num ${signCls(b.ret)}` }, pct(b.ret, true, 1)),
-        el("td", { class: "muted" }, { on_time: "存档", late: "补记，不计分", recomputed: "回算，不计分" }[b.source] || "")));
-      kids.push(el("h3", {}, "到期回看"),
-        table(["日期", ...sp.signals.map((x) => x.name), "之后实际涨跌", "来源"], back, { numCols: [sp.signals.length + 1] }),
+      // 当时的偏向说对没有（与 report._verdict 一致）；老存档没有 verdict 字段时在这里补
+      const verdict = (x, ret) => x.verdict != null ? x.verdict
+        : x.tone == null ? "" : x.tone === 0 ? "无倾向，不判断" : `${x.tone > 0 ? "偏多" : "偏空"}，${x.tone * ret > 0 ? "✓ 说对" : "✗ 说错"}`;
+      const back = sp.lookback.map((b) => {
+        const i0 = didx(b.date), c0 = fin(b.close0) ? b.close0 : S.hist.price[i0], c1 = fin(b.close1) ? b.close1 : S.hist.price[i0 + b.h];
+        return el("tr", {},
+          el("td", { class: "nowrap" }, `${b.h} 天前`),
+          el("td", { class: "nowrap num" }, `${b.date.slice(5)}：${fmtP(c0)}`),
+          el("td", { class: "nowrap num" }, `${dstr(i0 + b.h).slice(5)}：${fmtP(c1)}`),
+          el("td", { class: `num ${signCls(b.ret)}` }, pct(b.ret, true, 1)),
+          ...b.signals.map((x) => el("td", { class: "nowrap" }, zoneOf(x), el("div", { class: "muted small" }, verdict(x, b.ret)))),
+          el("td", { class: "muted" }, { on_time: "存档", late: "补记，不计分", recomputed: "回算，不计分" }[b.source] || ""));
+      });
+      kids.push(el("h3", {}, "到期回看：以前的判断说对没有"),
+        el("p", { class: "hint", style: "margin:0 0 8px" }, "拿 7 / 14 天前那天收盘时的档位，对照从那天收盘到所选日收盘的实际涨跌：偏多（绿）就看涨、偏空（红）就看跌，无倾向（灰）不判断。"
+          + "单次对错接近抛硬币，长期累计的成绩看日报全文第 9 节。"),
+        table(["", "当时收盘", "到所选日收盘", "实际涨跌", ...sp.signals.map((x) => `当时的${x.name}`), "来源"], back, { numCols: [1, 2, 3] }),
         sp.lookback.some((b) => b.source === "recomputed")
           ? el("p", { class: "hint" }, "回算：那天还没有存档，用截至那天的数据重算，与当天实时算的一致，但不计入前向成绩。") : null);
     } else {
       kids.push(el("p", { class: "muted" }, "7 / 14 天前的数据不足，无法回看。"));
     }
     kids.push(el("p", { class: "hint" },
-      "短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，不是超买）；2022-10 以来效果减半。"
+      "短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，不是超买），效果集中在很强档；2022-10 以来效果减半。"
       + "多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，越拥挤之后越容易跌。"
-      + "档位后的 ↑ / ↓ 表示信号处在高档 / 低档，颜色表示偏多（绿）/ 偏空（红）/ 无明显倾向（灰）。"
-      + "只是短线时机参考，不进综合分；两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币。累计前向成绩见日报全文第 9 节。"));
+      + (sp.tiers === 5 ? "档位分五档：↓↓ 很低、↓ 低、中、↑ 高、↑↑ 很高（分位 20% / 40% / 60% / 80% 划分）；" : "档位后的 ↑ / ↓ 表示信号处在高档 / 低档；")
+      + "颜色是回测里该档之后的偏向：偏多（绿）/ 偏空（红）/ 无明显倾向（灰）。"
+      + "只是短线时机参考，不进综合分；两端档位与基准只差 5～15 个百分点，单次判断接近抛硬币。累计前向成绩见日报全文第 9 节。"));
     return el("div", { class: "card" }, ...kids);
   }
 
@@ -572,7 +593,7 @@
     const bucket = riskBucket(C);
     const ddp = ddProb(d), d20 = ddp ? ddp.find((x) => x.thr === 0.2) : null;
     const level = ddLevel(d20 ? d20.p : NaN);
-    const ddText = ddp ? ddp.map((x) => `跌超 ${pct(x.thr, false)}：${pct(x.p, false)}（历史平均 ${pct(x.base, false)}）`).join("；") : null;
+    const ddText = ddp ? ddp.map((x) => `跌超 ${pct(x.thr, false)} 的概率 ${pct(x.p, false)}（历史平均 ${pct(x.base, false)}）`).join("；") : null;
     const levelColor = { 高: "var(--risk-high)", 中: "var(--risk-mid)", 低: "var(--risk-low)" }[level];
     const v30 = vol.ranges.find((x) => x.days === 30);
     const probs = Object.fromEntries(S.idx.prob.horizons.map((h) => [h, upProb(d, h)]));
@@ -589,7 +610,8 @@
     parts.push(el("div", { class: "banner" },
       el("strong", {}, `${date}（UTC 收盘）`), `　收盘 ${fmtP(close)}　`,
       rep ? `存档日报，生成于 ${rep.generated_at}` :
-        "该日没有存档日报：周期状态、分数、风险和波动按当时数据重算；关键位、情景和子项原始值只有存档日报才有。"));
+        "该日没有存档日报：周期状态、分数、风险和波动按当时数据重算；关键位、情景和子项原始值只有存档日报才有。",
+      el("div", { class: "reading" }, READING)));
 
     // 一句话结论
     const stInfo = key ? S.idx.states.find((s) => s.key === key) : null;
@@ -624,50 +646,59 @@
     // 实盘记录
     const fw = forwardStats(d);
     {
-      const kids = [el("h2", {}, "实盘记录（前向验证）")];
+      const kids = [el("h2", {}, "实盘记录（前向验证）"),
+        el("p", {}, "回测是事后拿历史算的，难免高估。实盘记录是把每天日报里的概率在当天原样存下来，等期限走完再用真实价格对答案，这才是真实成绩。")];
       if (!fw) {
         kids.push(el("p", {}, "该日之前还没有存档的预测。每份日报第一次生成时会把上涨概率原样存下来，到期后用真实价格打分。"));
       } else {
-        kids.push(el("p", {}, `自 ${fw.first} 起已记录 ${fw.days} 天的预测（只记每天第一次生成的日报，之后重算不覆盖）`
-          + (fw.late ? `；其中 ${fw.late} 天是补跑的，不参与打分` : "") + "。统计截至所选日期。"));
+        const ex = fw.example;
+        kids.push(el("ul", { class: "bul" },
+          el("li", {}, rich(ex
+            ? `**对答案**：每条预测各自跟它那天的收盘比。例：${ex.date} 收盘 ${fmtP(ex.close)}，当天记下「${ex.h} 天上涨概率 ${pct(ex.p, false)}」，要等到 ${ex.due}，看那天收盘是否高于 ${fmtP(ex.close)}`
+              + (ex.closeDue != null ? `（实际 ${fmtP(ex.closeDue)}，${ex.closeDue > ex.close ? "高于，算上涨" : "没有高于，算没涨"}）` : "") + "。之后每过一天，就多一条到期的记录。"
+            : "**对答案**：每条预测各自跟它那天的收盘比，期满那天收盘更高就算上涨。")),
+          el("li", {}, `自 ${fw.first} 起已存 ${fw.days} 天的预测（只记每天第一次生成的日报，之后重算不覆盖）`
+            + (fw.late ? `；其中 ${fw.late} 天是补跑的，不参与打分` : "") + "。统计截至所选日期。"),
+          el("li", {}, rich("**怎么看表**：已记录 = 存了多少天的预测；已到期 = 其中期限已走完、能对答案的天数；结果 = 已到期的那些天里实际上涨的占比，对比当时预测概率的平均（越接近越准）；"
+            + "技能分 = 和「每天都报历史基准概率」比谁更准，> 0 更准、< 0 更差；最后一列是回测时的技能分，实盘接近它说明回测可信。"))));
         const rows = fw.hs.map((x) => {
-          const bt = x.bt ? pct(x.bt.bss, true, 1) : "—";
+          const bt = x.bt ? sc(x.bt.bss) : "—";
           if (!x.resolved) {
             return el("tr", {}, el("td", {}, `${x.h} 天`), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, 0),
-              el("td", {}, x.nextDue ? `第一批结果 ${x.nextDue} 起` : "—"), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
+              el("td", {}, dueText(x)), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
           }
           const tilt = [];
-          if (x.hiN) tilt.push(`偏多 ${x.hiN} 天 → 上涨 ${pct(x.hiUp, false)}`);
-          if (x.loN) tilt.push(`偏空 ${x.loN} 天 → 上涨 ${pct(x.loUp, false)}`);
-          const note = `实际上涨 ${pct(x.up, false)}，平均预测 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
+          if (x.hiN) tilt.push(`偏多的 ${x.hiN} 天里上涨占比 ${pct(x.hiUp, false)}`);
+          if (x.loN) tilt.push(`偏空的 ${x.loN} 天里上涨占比 ${pct(x.loUp, false)}`);
+          const note = `实际上涨占比 ${pct(x.up, false)}，平均预测概率 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
           return el("tr", {}, el("td", {}, `${x.h} 天`), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, x.resolved),
             el("td", {}, note),
-            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${pct(x.bss, true, 1)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
+            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${sc(x.bss)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
             el("td", { class: "num" }, bt));
         });
-        kids.push(table(["期限", "已记录", "已到期", "结果", "技能分（实盘）", "技能分（回测）"], rows, { numCols: [1, 2, 4, 5] }));
-        kids.push(el("p", { class: "hint" }, `技能分 > 0 表示比"永远报历史基准"准。相邻日子的预测高度重叠，有效样本约为 已到期天数 ÷ 期限，少于 ${S.idx.forward.min_eff} 段时只作观察，不能说明好坏。`));
+        kids.push(table(["期限", "已记录（天）", "已到期（天）", "结果", "技能分（实盘）", "技能分（回测，对照）"], rows, { numCols: [1, 2, 4, 5] }));
+        kids.push(el("p", { class: "hint" }, `相邻日子的预测高度重叠（今天和明天的 90 天窗口有 89 天相同），有效样本约为 已到期天数 ÷ 期限，少于 ${S.idx.forward.min_eff} 段时只作观察，不能说明好坏。`));
       }
       const dfw = ddForwardStats(d);
       if (dfw) {
         kids.push(el("h3", {}, `90 天深跌概率（自 ${dfw.first} 起存档）`));
         const rows = dfw.rows.map((x) => {
-          const bt = x.bt ? pct(x.bt.bss, true, 1) : "—", name = `跌超 ${pct(x.thr, false)}`;
+          const bt = x.bt ? sc(x.bt.bss) : "—", name = `跌超 ${pct(x.thr, false)}`;
           if (!x.resolved) {
             return el("tr", {}, el("td", {}, name), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, 0),
-              el("td", {}, x.nextDue ? `第一批结果 ${x.nextDue} 起` : "—"), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
+              el("td", {}, dueText(x)), el("td", { class: "num" }, "—"), el("td", { class: "num" }, bt));
           }
           const tilt = [];
-          if (x.hiN) tilt.push(`概率高于基准 ${x.hiN} 天 → 发生 ${pct(x.hiRate, false)}`);
-          if (x.loN) tilt.push(`低于基准 ${x.loN} 天 → 发生 ${pct(x.loRate, false)}`);
-          const note = `实际发生 ${pct(x.rate, false)}，平均预测 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
+          if (x.hiN) tilt.push(`概率高于基准的 ${x.hiN} 天里发生占比 ${pct(x.hiRate, false)}`);
+          if (x.loN) tilt.push(`低于基准的 ${x.loN} 天里发生占比 ${pct(x.loRate, false)}`);
+          const note = `实际发生占比 ${pct(x.rate, false)}，平均预测概率 ${pct(x.pMean, false)}` + (tilt.length ? "；" + tilt.join("，") : "");
           return el("tr", {}, el("td", {}, name), el("td", { class: "num" }, x.recorded), el("td", { class: "num" }, x.resolved),
             el("td", {}, note),
-            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${pct(x.bss, true, 1)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
+            el("td", { class: `num ${x.enough ? signCls(x.bss) : ""}` }, `${sc(x.bss)}${x.enough ? "" : `（约 ${x.eff.toFixed(1)} 段，样本不足）`}`),
             el("td", { class: "num" }, bt));
         });
-        kids.push(table(["事件", "已记录", "已到期", "结果", "技能分（实盘）", "技能分（回测）"], rows, { numCols: [1, 2, 4, 5] }));
-        kids.push(el("p", { class: "hint" }, "发生 = 之后 90 天里的收盘最低点比当天收盘跌幅超过阈值，与回测口径一致。"));
+        kids.push(table(["事件", "已记录（天）", "已到期（天）", "结果", "技能分（实盘）", "技能分（回测，对照）"], rows, { numCols: [1, 2, 4, 5] }));
+        kids.push(el("p", { class: "hint" }, "做法同上。对答案：每条预测各自跟它那天的收盘比，之后 90 天里只要有一天收盘比那天低 20%（或 30%）以上，就算「发生」，与回测口径一致。"));
       }
       parts.push(el("div", { class: "card" }, ...kids));
     }
@@ -720,7 +751,7 @@
       key ? el("h3", {}, "状态如何变化") : null,
       key ? el("ul", { class: "bul" }, transitions(d).map((x) => el("li", {}, x))) : null,
       el("h3", {}, "各状态在此之前的历史表现（2015-07 起）"),
-      table(["状态", "段数", "180 天上涨", "180 天均值", "365 天上涨", "365 天均值", "365 天段数", "90 天内跌超 30%"], stRows, { numCols: [1, 2, 3, 4, 5, 6, 7] }),
+      table(["状态", "段数", "180 天后上涨占比", "180 天平均涨跌", "365 天后上涨占比", "365 天平均涨跌", "365 天段数", "90 天内跌超 30% 的占比"], stRows, { numCols: [1, 2, 3, 4, 5, 6, 7] }),
       el("p", { class: "hint" }, "段数：相隔 60 天以上算新的一段，同一段里的日子高度相关，段数才接近独立样本数。")));
 
     // 风险与波动
@@ -740,13 +771,13 @@
       el("div", { class: "card" }, el("h2", {}, "未来 90 天最大回撤"),
         ddText ? el("p", {}, `周期层 + 趋势层 → 逻辑回归（只用所选日期已知结果的历史）：${ddText}。`
           + `深跌风险按跌超 20% 的概率分档：≥ ${pct(S.idx.drawdown.levels[0][0], false)} 高，≥ ${pct(S.idx.drawdown.levels[1][0], false)} 中，其余低。`
-          + `回测技能分：跌超 20% ${pct(S.idx.drawdown.backtest["0.2"].bss, true, 1)}，跌超 30% ${pct(S.idx.drawdown.backtest["0.3"].bss, true, 1)}（不显著）。`) : null,
-        el("h3", {}, "参考：按周期层分档的历史统计（不含趋势层）"),
-        table(["周期层分档", "天数", "中位数", "最差 10%", "跌超 20%", "跌超 30%"], drRows, { numCols: [1, 2, 3, 4, 5] }),
+          + `回测技能分：跌超 20% ${sc(S.idx.drawdown.backtest["0.2"].bss)}，跌超 30% ${sc(S.idx.drawdown.backtest["0.3"].bss)}（不显著）。`) : null,
+        el("h3", {}, "参考：按周期层分档的历史统计（不含趋势层；90 天内最大跌幅）"),
+        table(["周期层分档", "天数", "最大跌幅中位数", "最差一成的日子", "跌超 20% 的占比", "跌超 30% 的占比"], drRows, { numCols: [1, 2, 3, 4, 5] }),
         el("p", { class: "hint" }, "只统计所选日期之前、已走完 90 天的日子。")),
       el("div", { class: "card" }, el("h2", {}, "波动区间"),
         el("p", { class: "hint", style: "margin:0 0 8px" }, `${vol.source}，年化 ${pct(vol.sigma, false)}；近 30 天实现波动 ${pct(vol.rv30, false)}`),
-        vRows.length ? table(["期限", "±1σ 区间", "±2σ 区间", "历史落在 ±1σ 内", "±2σ 内"], vRows, { numCols: [1, 2, 3, 4] }) : el("p", { class: "muted" }, "缺少波动数据"),
+        vRows.length ? table(["期限", "±1σ 区间", "±2σ 区间", "历史落在 ±1σ 内的占比", "±2σ 内的占比"], vRows, { numCols: [1, 2, 3, 4] }) : el("p", { class: "muted" }, "缺少波动数据"),
         inside ? el("p", { class: "hint" }, inside) : null,
         el("p", { class: "hint" }, "BTC 有肥尾，±2σ 之外的大波动比正态分布更常见；DVOL 区间历史上校准良好，实现波动区间偏窄。"))));
 

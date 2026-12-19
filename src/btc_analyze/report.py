@@ -253,14 +253,17 @@ def _tilt90(x: dict) -> str:
     if not bt:
         return ""
     if d >= prob.EDGE:
-        return f"比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。"
+        return f"比基准高 {d * 100:.0f} 个百分点：回测中这类日子之后 90 天实际上涨占比 {bt['high']:.0%}（同期全部日子 {bt['base']:.0%}）。"
     if d <= -prob.EDGE:
-        return (f"比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨只有 {bt['low']:.0%}"
+        return (f"比基准低 {-d * 100:.0f} 个百分点（偏空）：回测中这类日子之后 90 天实际上涨占比只有 {bt['low']:.0%}"
                 f"（同期全部日子 {bt['base']:.0%}），但历史上只有约 7 段这样的行情。")
     return "与基准相差不到 10 个百分点：没有明显的方向倾向。"
 
 
 LAYER_SHORT = {"C": "周期", "T": "趋势", "S": "结构", "F": "资金情绪"}
+# 读数约定（网页 app.js 的 READING 与此一致）
+READING = ("读数约定：带 +/- 号的百分数是涨跌幅（如 -2.6%）；不带符号的百分数是概率或占比"
+           "（如「上涨概率 87%」= 87% 的可能涨，「上涨占比 60%」= 历史上 10 天里约 6 天涨）；综合分、技能分、IC 是分数，用小数。")
 
 
 def contributions(row: pd.Series, lw: dict) -> dict:
@@ -303,13 +306,13 @@ def _score_lines(r: ScoreResult, probs: list[dict]) -> list[str]:
             continue
         t = f"{lv} {x['up']:.0%}（{int(x['episodes'])} 段）"
         items.append(f"**{t}**" if lv == r.confidence else t)
-    line = f"- 置信度 **{r.confidence}**（{CONF_REASONS[r.confidence]}）。历史上{side}日子，90 天后上涨比例按置信度：" + " / ".join(items) + "。"
+    line = f"- 置信度 **{r.confidence}**（{CONF_REASONS[r.confidence]}）。历史上{side}日子，90 天后上涨占比按置信度：" + " / ".join(items) + "。"
     p90 = next((x for x in probs if x["h"] == 90 and x.get("p") is not None), None)
     mine = cs.loc[r.confidence] if r.confidence in cs.index else None
     if p90 and mine is not None and mine["days"] and np.isfinite(mine["up"]):
         gap = mine["up"] - p90["p"]
         if abs(gap) >= prob.EDGE:
-            line += (f"同类日子的实际上涨比例比今天的概率（{p90['p']:.0%}）{'低' if gap < 0 else '高'} {abs(gap) * 100:.0f} 个百分点，"
+            line += (f"同类日子的实际上涨占比比今天的概率（{p90['p']:.0%}）{'低' if gap < 0 else '高'} {abs(gap) * 100:.0f} 个百分点，"
                      f"上面的概率可能偏{'乐观' if gap < 0 else '悲观'}。")
     return out + [line]
 
@@ -362,7 +365,7 @@ def _cycle_section(r: ScoreResult, states: pd.Series, st: pd.DataFrame) -> list[
                   if prev.iloc[-1] else "")
     md += ["", "状态如何变化："] + [f"- {x}" for x in _transitions(regime.state_frame(r.layers).loc[r.date])]
     md += ["", "各状态的历史表现（2015-07 起；只用当时数据判定状态）：", "",
-           "| | 状态 | 段数 | 180 天上涨 | 180 天均值 | 365 天上涨 | 365 天均值 | 90 天内跌超 30% |", "|---|---|---|---|---|---|---|---|"]
+           "| | 状态 | 段数 | 180 天后上涨占比 | 180 天平均涨跌 | 365 天后上涨占比 | 365 天平均涨跌 | 90 天内跌超 30% 的占比 |", "|---|---|---|---|---|---|---|---|"]
     for k in [*regime.STATE_ORDER, "all"]:
         x = st.loc[k]
         mark = "▶" if k == key else ""
@@ -373,7 +376,7 @@ def _cycle_section(r: ScoreResult, states: pd.Series, st: pd.DataFrame) -> list[
 
 
 def _dd_text(ddp: list[dict]) -> str:
-    return " / ".join(f"跌超 {x['thr']:.0%}：**{x['p']:.0%}**（历史平均 {x['base']:.0%}）" for x in ddp if x.get("p") is not None)
+    return " / ".join(f"跌超 {x['thr']:.0%} 的概率 **{x['p']:.0%}**（历史平均 {x['base']:.0%}）" for x in ddp if x.get("p") is not None)
 
 
 def _dd_lines(r: ScoreResult, ddp: list[dict]) -> list[str]:
@@ -384,7 +387,7 @@ def _dd_lines(r: ScoreResult, ddp: list[dict]) -> list[str]:
     bt = regime.DD_BACKTEST
     return [f"- 90 天内最大跌幅（相对今天收盘，看途中最低点）{_dd_text(ddp)}。由周期层（{row['C']:+.2f}）和趋势层（{row['T']:+.2f}）估计："
             "趋势向下时中途深跌明显更常见，但估值到了很低估档，不论趋势都很少再深跌。"
-            f"回测（2019 年起逐日样本外）技能分：跌超 20% {bt[0.2]['bss']:+.0%}（明显好于基准），跌超 30% {bt[0.3]['bss']:+.0%}（不显著）。"]
+            f"回测（2019 年起逐日样本外）技能分：跌超 20% {bt[0.2]['bss']:+.2f}（明显好于基准），跌超 30% {bt[0.3]['bss']:+.2f}（不显著）。"]
 
 
 def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp: list[dict]) -> list[str]:
@@ -394,14 +397,14 @@ def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp
     if any(x.get("p") is not None for x in ddp):
         md += [f"未来 90 天内最大跌幅的概率（周期层 + 趋势层 → 逻辑回归，只用今天已知结果的历史，每天重新估计）：{_dd_text(ddp)}。"
                f"深跌风险的高 / 中 / 低按跌超 20% 的概率分：≥ {regime.DD_LEVELS[0][0]:.0%} 高，≥ {regime.DD_LEVELS[1][0]:.0%} 中，其余低。"
-               f"回测技能分：跌超 20% {bt[0.2]['bss']:+.1%}（原来按周期层分档统计为 {bt[0.2]['old']:+.1%}），"
-               f"跌超 30% {bt[0.3]['bss']:+.1%}（原来 {bt[0.3]['old']:+.1%}，两者与基准之差都不显著）。", ""]
-    md += ["参考：按周期层分档的历史统计（不含趋势层）：", "",
-          "| | 周期层分档 | 中位数 | 最差 10% | 跌超 20% | 跌超 30% |", "|---|---|---|---|---|---|"]
+               f"回测技能分：跌超 20% {bt[0.2]['bss']:+.2f}（原来按周期层分档统计为 {bt[0.2]['old']:+.2f}），"
+               f"跌超 30% {bt[0.3]['bss']:+.2f}（原来 {bt[0.3]['old']:+.2f}，两者与基准之差都不显著）。", ""]
+    md += ["参考：按周期层分档的历史统计（不含趋势层；90 天内最大跌幅）：", "",
+          "| | 周期层分档 | 最大跌幅中位数 | 最差一成的日子 | 跌超 20% 的占比 | 跌超 30% 的占比 |", "|---|---|---|---|---|---|"]
     for k, x in dr.iterrows():
         md.append(f"| {'▶' if k == bucket else ''} | {k} | {x['median']:+.0%} | {x['p10']:+.0%} | {x['gt20']:.0%} | {x['gt30']:.0%} |")
     md += ["", f"波动区间（{vol['source']}，年化 {vol['sigma_annual']:.0%}；近 30 天实现波动 {vol['rv30']:.0%}）：", "",
-           "| 期限 | ±1σ 区间 | ±2σ 区间 | 历史上落在 ±1σ 内 | ±2σ 内 |", "|---|---|---|---|---|"]
+           "| 期限 | ±1σ 区间 | ±2σ 区间 | 历史上落在 ±1σ 内的占比 | ±2σ 内的占比 |", "|---|---|---|---|---|"]
     for x in vol["ranges"]:
         md.append(f"| {x['days']} 天 | {_p(x['lo1'])} ～ {_p(x['hi1'])} | {_p(x['lo2'])} ～ {_p(x['hi2'])} | {x['hit1']:.0%} | {x['hit2']:.0%} |")
     v30 = next((x for x in vol["ranges"] if x["days"] == 30), None)
@@ -421,7 +424,7 @@ def _prob_lines(probs: list[dict]) -> list[str]:
     tilt = []
     for x in sorted(probs, key=lambda x: -x["h"]):
         bt = prob.BACKTEST.get(x["h"], {})
-        ev = f"技能分 {bt['bss']:+.0%}，" + ("明显好于基准" if bt["significant"] else "与基准差别不显著，只作参考") if bt else "—"
+        ev = f"技能分 {bt['bss']:+.2f}，" + ("明显好于基准" if bt["significant"] else "与基准差别不显著，只作参考") if bt else "—"
         if x.get("p") is None:
             md.append(f"| {x['h']} 天 | — | — | {ev} |")
             continue
@@ -451,16 +454,30 @@ def _shortpos_cell(sig: str, v: float | None) -> str:
     t = shortpos.tone(sig, v)
     if t is None:
         return "—"
-    arrow = {2: "↑", 0: "↓"}.get(int(shortpos.tier(v)), "")  # 箭头表示信号高低，颜色表示偏多 / 偏空
-    return f"{DOTS[t]} {shortpos.label(sig, v)}{arrow}"
+    return f"{DOTS[t]} {shortpos.label(sig, v)}{shortpos.arrow(v)}"  # 箭头表示信号高低，颜色表示偏多 / 偏空
+
+
+def _verdict(tone: int | None, ret: float) -> str:
+    """到期回看：当时的偏向说对没有（无倾向的档不判断）。"""
+    if tone is None:
+        return ""
+    if tone == 0:
+        return "无倾向，不判断"
+    side = "偏多" if tone > 0 else "偏空"
+    return f"{side}，{'✓ 说对' if tone * ret > 0 else '✗ 说错'}"
 
 
 def _shortpos_view(vals: dict | None, back: list[dict]) -> dict | None:
     """网页「短线位置」卡片的数据。"""
     if vals is None:
         return None
-    sig = lambda s, v: {"key": s, "name": shortpos.SIGNALS[s], "value": v,  # noqa: E731
-                        "label": shortpos.label(s, v), "tone": shortpos.tone(s, v)}
+    def sig(s: str, v: float | None, ret: float | None = None) -> dict:
+        t = shortpos.tier(v)
+        x = {"key": s, "name": shortpos.SIGNALS[s], "value": v, "label": shortpos.label(s, v), "tone": shortpos.tone(s, v),
+             "tier": int(t) if np.isfinite(t) else None, "arrow": shortpos.arrow(v)}
+        if ret is not None:
+            x["verdict"] = _verdict(x["tone"], ret)
+        return x
     signals = []
     for s in shortpos.SIGNALS:
         x = sig(s, vals.get(s))
@@ -469,32 +486,42 @@ def _shortpos_view(vals: dict | None, back: list[dict]) -> dict | None:
             x["backtest"] = [{"h": h, "up": shortpos.BACKTEST[(s, h)]["up"][t], "base": shortpos.BACKTEST[(s, h)]["base"]}
                              for h in shortpos.SHADOW_H]
         signals.append(x)
-    return {"signals": signals,
+    return {"tiers": len(shortpos.CUTS) + 1,
+            "signals": signals,
             "lookback": [{"h": b["h"], "date": f"{b['date']:%Y-%m-%d}", "ret": b["ret"], "source": b["source"],
-                          "signals": [sig(s, b["vals"].get(s)) for s in shortpos.SIGNALS]} for b in back]}
+                          "close0": b.get("close0"), "close1": b.get("close1"),
+                          "signals": [sig(s, b["vals"].get(s), b["ret"]) for s in shortpos.SIGNALS]} for b in back]}
 
 
 def _shortpos_lines(vals: dict, back: list[dict]) -> list[str]:
     """短线位置（试用）：当天档位与 7 / 14 天前的回看。"""
     md = ["### 短线位置（试用，未经前向验证）", "",
-          "| 信号 | 当前分位 | 档位 | 回测：该档之后 7 天上涨 | 回测：该档之后 14 天上涨 |", "|---|---|---|---|---|"]
+          "| 信号 | 当前分位 | 档位 | 回测：该档 7 天后上涨占比 | 回测：该档 14 天后上涨占比 |", "|---|---|---|---|---|"]
     for sig, name in shortpos.SIGNALS.items():
         v = vals.get(sig)
         if v is None:
             md.append(f"| {name} | — | — | — | — |")
             continue
         t = int(shortpos.tier(v))
-        cells = [f"{bt['up'][t]:.0%}（全部 {bt['base']:.0%}）" for bt in (shortpos.BACKTEST[(sig, h)] for h in shortpos.SHADOW_H)]
-        md.append(f"| {name} | {v:.0%} | {_shortpos_cell(sig, v)} | {' | '.join(cells)} |")
+        cells = [f"{bt['up'][t]:.0%}（全部日子 {bt['base']:.0%}）" for bt in (shortpos.BACKTEST[(sig, h)] for h in shortpos.SHADOW_H)]
+        md.append(f"| {name} | {np.floor(round(v * 100, 6)):.0f}% | {_shortpos_cell(sig, v)} | {' | '.join(cells)} |")  # 向下取整，与分档边界一致
     md.append("")
+    if back:
+        md += ["**到期回看**：拿 7 / 14 天前那天收盘时的档位，对照从那天收盘到今天收盘的实际涨跌，看当时的偏向说对没有"
+               "（偏多看涨、偏空看跌）。单次对错接近抛硬币，要看第 9 节的累计成绩。", ""]
     for b in back:
-        mark = {"on_time": "", "late": "（补记，不计入成绩）", "recomputed": "（回算，不计入成绩）"}[b["source"]]
-        sigs = "、".join(f"{shortpos.SIGNALS[s]} {_shortpos_cell(s, b['vals'].get(s))}" for s in shortpos.SIGNALS)
-        md.append(f"- {b['h']} 天前（{b['date']:%m-%d}）：{sigs} → 之后 {b['h']} 天 **{b['ret']:+.1%}**{mark}")
-    md += ["- 短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，"
-           "不是超买）；2022-10 以来效果减半、区间含 0。多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，"
-           "越拥挤之后越容易跌，近期依然成立。档位后的 ↑ / ↓ 表示信号处在高档 / 低档，颜色表示偏多 / 偏空。",
-           "- 只是短线时机参考，不进综合分。两端档位与基准只差 5～10 个百分点，单次判断接近抛硬币；"
+        mark = {"on_time": "", "late": "（补记，不计入成绩）", "recomputed": "（回算：那天还没有存档，不计入成绩）"}[b["source"]]
+        sigs = "；".join(f"{shortpos.SIGNALS[s]} {_shortpos_cell(s, b['vals'].get(s))}"
+                        + (f"（{v}）" if (v := _verdict(shortpos.tone(s, b['vals'].get(s)), b['ret'])) else "")
+                        for s in shortpos.SIGNALS)
+        md.append(f"- {b['h']} 天前：{b['date']:%m-%d} 收盘 {_p(b['close0'])} → 今天 {b['date'] + pd.Timedelta(days=b['h']):%m-%d} 收盘 "
+                  f"{_p(b['close1'])}，涨跌 **{b['ret']:+.1%}**。当时 {sigs}{mark}")
+    md += ["- 档位分五档：↓↓ 很低、↓ 低、中、↑ 高、↑↑ 很高（按分位 20% / 40% / 60% / 80% 划分）；颜色是回测里该档之后的偏向："
+           "🟢 偏多、🔴 偏空、⚪ 无明显倾向。",
+           "- 短线动能：日线 RSI、30 天区间位置、近 14 天涨跌、偏离 50 日 EMA 在最近 3 年里的分位均值，越强之后越容易涨（动量，"
+           "不是超买），效果集中在很强档；2022-10 以来效果减半、区间含 0。多空拥挤：全市场多空人数比、大户多空持仓比在最近 1 年里的分位均值，"
+           "越拥挤之后越容易跌，近期依然成立。",
+           "- 只是短线时机参考，不进综合分。两端档位与基准只差 5～15 个百分点，单次判断接近抛硬币；"
            "累计前向成绩见第 9 节，满一年后按事先定好的规则决定转正或撤下（回测第 14 节）。", ""]
     return md
 
@@ -538,6 +565,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md.append(f"# BTC 日报 {d:%Y-%m-%d}（UTC 收盘）")
     md.append("")
     md.append(f"收盘 **{_p(close)}**（Binance BTCUSDT）｜生成于 {utcnow():%Y-%m-%d %H:%M} UTC")
+    md.append("")
+    md.append(f"*{READING}*")
     md.append("")
     states, st = _states(r)
     vol = regime.vol_ranges(r.indicators, r.indicators["price"], d, close)

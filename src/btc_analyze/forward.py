@@ -102,6 +102,15 @@ def evaluate(store: Store, price: pd.Series, as_of: pd.Timestamp | None = None) 
     out["first"] = df["data_date"].min()
     out["days"] = int(df["data_date"].nunique())
     out["late"] = int(df.loc[~df["on_time"], "data_date"].nunique())
+    # 讲解用的例子：最长期限里最早一条按时的预测
+    h_ex = max(prob.HORIZONS)
+    ex = df[(df["h"] == h_ex) & df["on_time"]]
+    if len(ex) and np.isfinite(price.get(ex["data_date"].iloc[0], np.nan)):
+        d0 = ex["data_date"].iloc[0]
+        due = d0 + pd.Timedelta(days=h_ex)
+        p1 = price.get(due, np.nan) if due <= as_of else np.nan
+        out["example"] = {"h": h_ex, "date": d0, "p": float(ex["p"].iloc[0]), "close": float(price[d0]), "due": due,
+                          "close_due": float(p1) if np.isfinite(p1) else None}
     for h in prob.HORIZONS:
         g = df[(df["h"] == h) & df["on_time"]].copy()
         p0 = price.reindex(g["data_date"]).to_numpy()
@@ -130,45 +139,72 @@ def evaluate(store: Store, price: pd.Series, as_of: pd.Timestamp | None = None) 
 def brief(ev: dict) -> str:
     """一句话概括前向成绩（放在概率表下面）。"""
     if not ev["first"]:
-        return "实盘记录：今天开始存档预测，到期后自动打分（见第 9 节）。"
+        return "上涨概率的实盘记录：今天开始存档预测，到期后自动打分（见第 9 节）。"
     parts = []
     for x in sorted(ev["horizons"], key=lambda x: -x["h"]):
         if not x["resolved"]:
-            due = f"，{x['next_due']:%Y-%m-%d} 起陆续揭晓" if x["next_due"] is not None else ""
-            parts.append(f"{x['h']} 天预测已记录 {x['recorded']} 天、尚无到期{due}")
+            due = f"，最早一条 {x['next_due']:%Y-%m-%d} 到期" if x["next_due"] is not None else ""
+            parts.append(f"{x['h']} 天预测已存 {x['recorded']} 天{due}")
         else:
-            bss = "—" if x.get("bss") is None else f"{x['bss']:+.0%}"
-            parts.append(f"{x['h']} 天已到期 {x['resolved']} 天、技能分 {bss}" + ("" if x["enough"] else "（样本不足）"))
-    return f"实盘记录（自 {ev['first']:%Y-%m-%d}）：" + "；".join(parts) + "。详见第 9 节。"
+            bss = "—" if x.get("bss") is None else f"{x['bss']:+.2f}"
+            parts.append(f"{x['h']} 天预测已有 {x['resolved']} 天到期、技能分 {bss}" + ("" if x["enough"] else "（样本不足）"))
+    return (f"上涨概率的实盘记录：自 {ev['first']:%Y-%m-%d} 起每天存下当天的概率，等期限走完再用真实价格对答案——"
+            + "；".join(parts) + "。详见第 9 节。")
+
+
+def _due_text(x: dict) -> str:
+    """还没有到期时的说明：最早一条哪天记的、哪天到期。"""
+    if x["next_due"] is None:
+        return "—"
+    made = x["next_due"] - pd.Timedelta(days=x["h"])
+    return f"还没有到期：最早一条（{made:%m-%d} 记的）{x['next_due']:%Y-%m-%d} 到期"
+
+
+def example_text(ev: dict) -> str:
+    """用最早一条预测讲清楚"跟什么时候比"。"""
+    ex = ev.get("example")
+    if not ex:
+        return "- 对答案：每条预测各自跟它那天的收盘比，期满那天收盘更高就算上涨。"
+    head = (f"- 对答案：每条预测各自跟它那天的收盘比。例：{ex['date']:%Y-%m-%d} 收盘 {ex['close']:,.0f}，当天记下"
+            f"「{ex['h']} 天上涨概率 {ex['p']:.0%}」，要等到 {ex['due']:%Y-%m-%d}，看那天收盘是否高于 {ex['close']:,.0f}")
+    if ex.get("close_due") is not None:
+        hit = "高于，算上涨" if ex["close_due"] > ex["close"] else "没有高于，算没涨"
+        return head + f"（实际 {ex['close_due']:,.0f}，{hit}）。之后每过一天，就多一条到期的记录。"
+    return head + "。之后每过一天，就多一条到期的记录。"
 
 
 def section(ev: dict) -> list[str]:
     """日报里的「实盘记录（前向验证）」一节。"""
-    md = ["## 9. 实盘记录（前向验证）"]
+    md = ["## 9. 实盘记录（前向验证）", "",
+          "回测是事后拿历史算的，难免高估。实盘记录是把每天日报里的概率在当天原样存下来，等期限走完再用真实价格对答案，"
+          "这才是真实成绩。", ""]
     if not ev["first"]:
         md += ["- 还没有记录。从今天起每份日报的上涨概率都会原样存档，到期后自动打分。", ""]
         return md
-    md.append(f"- 自 {ev['first']:%Y-%m-%d} 起已记录 {ev['days']} 天的预测（只记每天第一次生成的日报，之后重算不覆盖）"
+    md.append(example_text(ev))
+    md.append(f"- 自 {ev['first']:%Y-%m-%d} 起已存 {ev['days']} 天的预测（只记每天第一次生成的日报，之后重算不覆盖）"
               + (f"；其中 {ev['late']} 天是补跑的，不参与打分" if ev["late"] else "") + "。")
+    md.append("- 怎么看表：**已记录** = 存了多少天的预测；**已到期** = 其中期限已走完、能对答案的天数；"
+              "**结果** = 已到期的那些天里实际上涨的占比，对比当时预测概率的平均（两者越接近说明概率越准）；"
+              "**技能分** = 和「每天都报历史基准概率」比谁更准，> 0 更准、< 0 更差；最后一列是回测时的技能分，实盘接近它说明回测可信。")
     rows = []
     for x in sorted(ev["horizons"], key=lambda x: -x["h"]):
         bt = x["backtest"]
-        bt_txt = f"{bt['bss']:+.1%}" if bt else "—"
+        bt_txt = f"{bt['bss']:+.2f}" if bt else "—"
         if not x["resolved"]:
-            due = f"{x['next_due']:%Y-%m-%d} 起" if x["next_due"] is not None else "—"
-            rows.append(f"| {x['h']} 天 | {x['recorded']} | 0 | 第一批结果 {due} | — | {bt_txt} |")
+            rows.append(f"| {x['h']} 天 | {x['recorded']} | 0 | {_due_text(x)} | — | {bt_txt} |")
             continue
-        bss = "—" if x.get("bss") is None else f"{x['bss']:+.1%}"
+        bss = "—" if x.get("bss") is None else f"{x['bss']:+.2f}"
         tilt = []
         if x["hi_n"]:
-            tilt.append(f"偏多 {x['hi_n']} 天 → 上涨 {x['hi_up']:.0%}")
+            tilt.append(f"偏多的 {x['hi_n']} 天里上涨占比 {x['hi_up']:.0%}")
         if x["lo_n"]:
-            tilt.append(f"偏空 {x['lo_n']} 天 → 上涨 {x['lo_up']:.0%}")
-        note = f"实际上涨 {x['up']:.0%}，平均预测 {x['p_mean']:.0%}" + ("；" + "，".join(tilt) if tilt else "")
+            tilt.append(f"偏空的 {x['lo_n']} 天里上涨占比 {x['lo_up']:.0%}")
+        note = f"实际上涨占比 {x['up']:.0%}，平均预测概率 {x['p_mean']:.0%}" + ("；" + "，".join(tilt) if tilt else "")
         flag = "" if x["enough"] else f"（约 {x['eff']:.1f} 段，样本不足）"
         rows.append(f"| {x['h']} 天 | {x['recorded']} | {x['resolved']} | {note} | {bss}{flag} | {bt_txt} |")
-    md += ["", "| 期限 | 已记录 | 已到期 | 结果 | 技能分（实盘） | 技能分（回测） |", "|---|---|---|---|---|---|", *rows, ""]
-    md.append(f"- 技能分 > 0 表示比\"永远报历史基准\"准。相邻日子的预测高度重叠，有效样本约为 已到期天数 ÷ 期限，"
+    md += ["", "| 期限 | 已记录（天） | 已到期（天） | 结果 | 技能分（实盘） | 技能分（回测，对照） |", "|---|---|---|---|---|---|", *rows, ""]
+    md.append(f"- 相邻日子的预测高度重叠（今天和明天的 90 天窗口有 89 天相同），有效样本约为 已到期天数 ÷ 期限，"
               f"少于 {MIN_EFF} 段时只作观察，不能说明好坏。")
     md.append("")
     return md
@@ -238,12 +274,13 @@ def dd_brief(ev: dict) -> str:
     parts = []
     for x in ev["rows"]:
         if not x["resolved"]:
-            due = f"，{x['next_due']:%Y-%m-%d} 起陆续揭晓" if x["next_due"] is not None else ""
-            parts.append(f"跌超 {x['thr']:.0%} 已记录 {x['recorded']} 天、尚无到期{due}")
+            due = f"，最早一条 {x['next_due']:%Y-%m-%d} 到期" if x["next_due"] is not None else ""
+            parts.append(f"跌超 {x['thr']:.0%} 已存 {x['recorded']} 天{due}")
         else:
-            bss = "—" if x.get("bss") is None else f"{x['bss']:+.0%}"
-            parts.append(f"跌超 {x['thr']:.0%} 已到期 {x['resolved']} 天、技能分 {bss}" + ("" if x["enough"] else "（样本不足）"))
-    return f"深跌概率的实盘记录（自 {ev['first']:%Y-%m-%d}）：" + "；".join(parts) + "。详见第 9 节。"
+            bss = "—" if x.get("bss") is None else f"{x['bss']:+.2f}"
+            parts.append(f"跌超 {x['thr']:.0%} 已有 {x['resolved']} 天到期、技能分 {bss}" + ("" if x["enough"] else "（样本不足）"))
+    return (f"深跌概率的实盘记录：自 {ev['first']:%Y-%m-%d} 起每天存下当天的概率，90 天后看途中是否真的跌到——"
+            + "；".join(parts) + "。详见第 9 节。")
 
 
 def dd_section(ev: dict) -> list[str]:
@@ -251,25 +288,25 @@ def dd_section(ev: dict) -> list[str]:
     md = ["### 90 天深跌概率"]
     if not ev["first"]:
         return md + ["- 还没有记录。从今天起每份日报的深跌概率都会原样存档，到期后自动打分。", ""]
-    md.append(f"- 自 {ev['first']:%Y-%m-%d} 起存档。发生 = 之后 90 天里的收盘最低点比当天收盘跌幅超过阈值，与回测口径一致。")
+    md.append(f"- 自 {ev['first']:%Y-%m-%d} 起存档，做法同上。对答案：每条预测各自跟它那天的收盘比，"
+              "之后 90 天里只要有一天收盘比那天低 20%（或 30%）以上，就算「发生」，与回测口径一致。")
     rows = []
     for x in ev["rows"]:
         bt = x["backtest"]
-        bt_txt = f"{bt['bss']:+.1%}" if bt else "—"
+        bt_txt = f"{bt['bss']:+.2f}" if bt else "—"
         if not x["resolved"]:
-            due = f"{x['next_due']:%Y-%m-%d} 起" if x["next_due"] is not None else "—"
-            rows.append(f"| 跌超 {x['thr']:.0%} | {x['recorded']} | 0 | 第一批结果 {due} | — | {bt_txt} |")
+            rows.append(f"| 跌超 {x['thr']:.0%} | {x['recorded']} | 0 | {_due_text(x)} | — | {bt_txt} |")
             continue
         tilt = []
         if x["hi_n"]:
-            tilt.append(f"概率高于基准 {x['hi_n']} 天 → 发生 {x['hi_rate']:.0%}")
+            tilt.append(f"概率高于基准的 {x['hi_n']} 天里发生占比 {x['hi_rate']:.0%}")
         if x["lo_n"]:
-            tilt.append(f"低于基准 {x['lo_n']} 天 → 发生 {x['lo_rate']:.0%}")
-        note = f"实际发生 {x['rate']:.0%}，平均预测 {x['p_mean']:.0%}" + ("；" + "，".join(tilt) if tilt else "")
-        bss = "—" if x.get("bss") is None else f"{x['bss']:+.1%}"
+            tilt.append(f"低于基准的 {x['lo_n']} 天里发生占比 {x['lo_rate']:.0%}")
+        note = f"实际发生占比 {x['rate']:.0%}，平均预测概率 {x['p_mean']:.0%}" + ("；" + "，".join(tilt) if tilt else "")
+        bss = "—" if x.get("bss") is None else f"{x['bss']:+.2f}"
         flag = "" if x["enough"] else f"（约 {x['eff']:.1f} 段，样本不足）"
         rows.append(f"| 跌超 {x['thr']:.0%} | {x['recorded']} | {x['resolved']} | {note} | {bss}{flag} | {bt_txt} |")
-    return md + ["", "| 事件 | 已记录 | 已到期 | 结果 | 技能分（实盘） | 技能分（回测） |", "|---|---|---|---|---|---|", *rows, ""]
+    return md + ["", "| 事件 | 已记录（天） | 已到期（天） | 结果 | 技能分（实盘） | 技能分（回测，对照） |", "|---|---|---|---|---|---|", *rows, ""]
 
 
 # ---------------- 影子预测 ----------------
@@ -347,17 +384,17 @@ def shadow_section(ev: dict) -> list[str]:
     rows = []
     for x in ev["rows"]:
         bt = x["backtest"]
-        bt_txt = " / ".join("—" if bt.get(m) is None else f"{bt[m]:+.1%}" for m in shortmove.SHADOW_MODELS)
+        bt_txt = " / ".join("—" if bt.get(m) is None else f"{bt[m]:+.2f}" for m in shortmove.SHADOW_MODELS)
         name = f"{x['h']} 天 {shortmove.EVENT_NAMES[x['event']]}"
         if not x["resolved"]:
             rows.append(f"| {name} | {x['recorded']} | 0 | — | — | — | {bt_txt} |")
             continue
-        bss = " / ".join("—" if v is None else f"{v:+.1%}" for v in x["bss"].values())
+        bss = " / ".join("—" if v is None else f"{v:+.2f}" for v in x["bss"].values())
         lo, hi = x["ci"]
         ci = "样本太少" if not np.isfinite(lo) else f"[{lo:+.4f}, {hi:+.4f}]"
         flag = "" if x["eff"] >= MIN_EFF else f"（约 {x['eff']:.1f} 段，样本不足）"
         rows.append(f"| {name} | {x['recorded']} | {x['resolved']} | {x['rate']:.0%} | {bss}{flag} | {x['diff']:+.4f} {ci} | {bt_txt} |")
-    md += ["", "| 期限 / 事件 | 已记录 | 已到期 | 实际发生 | 技能分：只用 DVOL / 加多空比 | 加多空比后 Brier 之差（负 = 更好） | 回测技能分 |",
+    md += ["", "| 期限 / 事件 | 已记录 | 已到期 | 实际发生占比 | 技能分：只用 DVOL / 加多空比 | 加多空比后 Brier 之差（负 = 更好） | 回测技能分 |",
            "|---|---|---|---|---|---|---|", *rows, ""]
     return md
 
@@ -423,14 +460,17 @@ def shortpos_lookback(store: Store, ohlc: pd.DataFrame, ind: pd.DataFrame, as_of
             r = row.iloc[0]
             vals = {s: (None if pd.isna(r[s]) else float(r[s])) for s in shortpos.SIGNALS}
             src = "on_time" if bool(r["on_time"]) else "late"
-        out.append({"h": h, "date": d0, "vals": vals, "ret": float(c[as_of] / c[d0] - 1), "source": src})
+        out.append({"h": h, "date": d0, "vals": vals, "close0": float(c[d0]), "close1": float(c[as_of]),
+                    "ret": float(c[as_of] / c[d0] - 1), "source": src})
     return out
 
 
 def shortpos_section(ev: dict) -> list[str]:
     """第 9 节里的短线位置前向成绩（当天档位与到期回看在"方向概率与短期倾向"一节）。"""
     md = ["### 短线位置（试用）的前向成绩",
-          "- 短线动能与多空拥挤的当天档位和 7 / 14 天前的回看在「方向概率与短期倾向」一节；这里累计所有已到期记录的成绩。"]
+          "- 每天存下当天两个信号的分位，7 / 14 天后对照那天收盘到期满那天收盘的涨跌。前面「到期回看」只看最近两条，这里累计所有已到期的记录。",
+          "- **前向 IC**：档位高低与之后涨跌的排序相关（-1～+1）。回测里短线动能为正（越强越涨）、多空拥挤为负（越拥挤越跌），"
+          "实盘 IC 与回测同号说明信号还有效。**各档上涨占比**：落在该档的日子里，期满时收盘高于当天的占比。"]
     if not ev["first"]:
         return md + ["- 还没有记录。", ""]
     md.append(f"- 事先定好的规则：7 天期限已到期满 {SHORTPOS_DECIDE_DAYS} 天后，前向 IC 与回测同号且 90% 区间不含 0 则去掉「试用」；"
@@ -439,7 +479,7 @@ def shortpos_section(ev: dict) -> list[str]:
     for x in ev["rows"]:
         bt = x["backtest"]
         lab = shortpos.LABELS[x["sig"]]
-        bt_txt = "—" if not bt else f"IC {bt['ic']:+.2f}；" + " / ".join(f"{lab[i]} {bt['up'][i]:.0%}" for i in range(3))
+        bt_txt = "—" if not bt else f"IC {bt['ic']:+.2f}；" + " / ".join(f"{lab[i]} {bt['up'][i]:.0%}" for i in range(shortpos.N_TIERS))
         name = f"{shortpos.SIGNALS[x['sig']]} {x['h']} 天"
         if not x["n"]:
             rows.append(f"| {name} | {x['recorded']} | 0 | — | — | {bt_txt} |")
@@ -447,8 +487,8 @@ def shortpos_section(ev: dict) -> list[str]:
         lo, hi = x["ci"]
         ic = "—" if not np.isfinite(x["ic"]) else f"{x['ic']:+.2f}" + ("" if not np.isfinite(lo) else f"（[{lo:+.2f}, {hi:+.2f}]）")
         flag = "" if x["eff"] >= MIN_EFF else f"（约 {x['eff']:.1f} 段，样本不足）"
-        ups = " / ".join(f"{lab[i]} {'—' if not np.isfinite(x['up'][i]) else format(x['up'][i], '.0%')}（{x['cnt'][i]}）" for i in range(3))
+        ups = " / ".join(f"{lab[i]} {'—' if not np.isfinite(x['up'][i]) else format(x['up'][i], '.0%')}（{x['cnt'][i]}）" for i in range(shortpos.N_TIERS))
         rows.append(f"| {name} | {x['recorded']} | {x['n']} | {ic}{flag} | {ups}；全部 {x['up_all']:.0%} | {bt_txt} |")
-    md += ["", "| 信号 / 期限 | 已记录 | 已到期 | 前向 IC（90% 区间） | 各档到期上涨比例（天数） | 回测 |",
+    md += ["", "| 信号 / 期限 | 已记录 | 已到期 | 前向 IC（90% 区间） | 各档上涨占比（天数） | 回测 |",
            "|---|---|---|---|---|---|", *rows, ""]
     return md

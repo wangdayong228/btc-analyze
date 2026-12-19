@@ -106,6 +106,7 @@ main { max-width: 1180px; margin: 0 auto; }
   background: var(--surface-1); border: 1px solid var(--border); color: var(--text-secondary);
 }
 .banner strong { color: var(--text-primary); }
+.banner .reading { margin-top: 4px; font-size: 12px; }
 
 .card {
   background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
@@ -141,6 +142,7 @@ td.nowrap { white-space: nowrap; }
 tr.current td { background: var(--hover); font-weight: 600; }
 tr.current td:first-child { box-shadow: inset 3px 0 0 var(--text-primary); }
 td.muted, span.muted { color: var(--text-secondary); }
+td .small { font-size: 11px; margin-top: 2px; color: var(--text-secondary); }
 .pos { color: var(--good-text); }
 .neg { color: var(--bad-text); }
 .table-wrap { overflow-x: auto; }
