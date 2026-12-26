@@ -9,7 +9,7 @@
 
   const DAY = 86400000;
   const $ = (s) => document.querySelector(s);
-  const S = { idx: null, hist: null, n: 0, sel: 0, e0: 0, reports: new Map(), range: "all" };
+  const S = { idx: null, hist: null, n: 0, sel: 0, e0: 0, reports: new Map(), range: "all", hiddenStates: new Set() };
 
   // ---------- 小工具 ----------
   function el(tag, attrs = {}, ...kids) {
@@ -954,13 +954,21 @@
   function chartCard() {
     const seg = el("div", { class: "seg", role: "group", "aria-label": "时间范围" },
       RANGES.map(([k, label]) => el("button", { type: "button", "aria-pressed": String(S.range === k), onclick: () => { S.range = k; render(); } }, label)));
-    const legend = el("div", { class: "legend" },
-      S.idx.states.map((s) => el("span", {}, el("span", { class: "swatch", style: `background:${stVar(s.key)}` }, ), s.name)));
+    // 点击图例：隐藏 / 显示色带上该状态的色块（只影响显示，刷新页面后恢复）
+    const toggleState = (key, btn) => {
+      const show = S.hiddenStates.delete(key);
+      if (!show) S.hiddenStates.add(key);
+      btn.setAttribute("aria-pressed", String(show));
+      drawChart();
+    };
+    const legend = el("div", { class: "legend", role: "group", "aria-label": "显示或隐藏周期状态" },
+      S.idx.states.map((s) => el("button", { type: "button", "aria-pressed": String(!S.hiddenStates.has(s.key)), onclick: (e) => toggleState(s.key, e.currentTarget) },
+        el("span", { class: "swatch", style: `--c:${stVar(s.key)}` }), s.name)));
     return el("div", { class: "card" },
       el("div", { class: "chart-head" }, el("h2", { style: "margin:0" }, "价格、周期状态与两层得分"), seg),
       legend,
       el("div", { class: "chart-wrap" }, sv("svg", { id: "chart", role: "img", "aria-label": "BTC 价格（对数坐标）、每日周期状态、周期层与趋势层得分" })),
-      el("p", { class: "hint" }, "点击图表选择日期；← / → 逐日切换。价格为对数坐标；色带为当天的周期状态。"));
+      el("p", { class: "hint" }, "点击图表选择日期；← / → 逐日切换。价格为对数坐标；色带为当天的周期状态，点击图例可隐藏 / 显示对应色块。"));
   }
 
   function windowRange() {
@@ -1038,7 +1046,7 @@
     for (let i = i0 + 1; i <= i1 + 1; i++) {
       if (i <= i1 && S.state[i] === S.state[runStart]) continue;
       const k = S.state[runStart];
-      if (k) {
+      if (k && !S.hiddenStates.has(k)) {
         const xa = x(runStart - 0.5 < i0 ? i0 : runStart - 0.5), xb = x(i - 0.5 > i1 ? i1 : i - 0.5);
         const wv = xb - xa, gap = wv > 4 ? 1 : 0;
         g.append(sv("rect", { x: (xa + gap).toFixed(1), y: ST.y, width: Math.max(0.8, wv - 2 * gap).toFixed(1), height: ST.h, rx: 2, fill: stVar(k) }));

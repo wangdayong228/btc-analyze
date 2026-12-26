@@ -151,8 +151,12 @@ td .small { font-size: 11px; margin-top: 2px; color: var(--text-secondary); }
 .seg { display: inline-flex; gap: 4px; }
 .seg button { cursor: pointer; min-height: 28px; padding: 3px 10px; font-size: 12px; }
 .seg button[aria-pressed="true"] { border-color: var(--text-primary); font-weight: 600; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-secondary); font-size: 12px; margin: 8px 0 4px; }
-.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 2px; color: var(--text-secondary); font-size: 12px; margin: 6px 0 2px -6px; }
+.legend button { display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.legend button:hover { background: var(--hover); }
+.legend .swatch { background: var(--c); border: 1.5px solid var(--c); }
+.legend button[aria-pressed="false"] { text-decoration: line-through; opacity: .55; }
+.legend button[aria-pressed="false"] .swatch { background: none; }
 #chart { width: 100%; display: block; touch-action: pan-y; }
 #chart text { font-family: inherit; }
 .chart-wrap { position: relative; }
