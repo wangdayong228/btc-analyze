@@ -8,7 +8,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-from btc_analyze import forward
+from btc_analyze import forward, migration
 from btc_analyze.glossary import GLOSSARY
 from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
@@ -326,8 +326,7 @@ def _score_lines(r: ScoreResult, probs: list[dict]) -> list[str]:
 
 
 def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame, vol: dict, dr: pd.DataFrame,
-              probs: list[dict], ddp: list[dict]) -> list[str]:
-    row = r.layers.loc[r.date]
+              probs: list[dict], ddp: list[dict], near: list[dict], mig: dict | None) -> list[str]:
     key = states.iloc[-1]
     md = ["## 一句话结论"]
     if key is None:
@@ -339,7 +338,7 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
     v30 = next((x for x in vol.get("ranges", []) if x["days"] == 30), None)
     vtxt = f"±{(np.exp(v30['sigma']) - 1) * 100:.0f}%（1σ）" if v30 else "—"
     p90 = next((x for x in probs if x["h"] == 90), {})
-    md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌风险：**{level}**{f"（跌超 20% 的概率 {d20['p']:.0%}）" if d20.get("p") is not None else ""} ｜ 30 天波动 **{vtxt}** ｜ "
+    md.append(f"周期状态：**{name}**（{desc}）｜ 90 天深跌风险：**{level}**{f"（跌超 20% 的概率 {d20['p']:.0%}，区间 {d20['lo']:.0%}～{d20['hi']:.0%}）" if d20.get("p") is not None else ""} ｜ 30 天波动 **{vtxt}** ｜ "
               f"90 天上涨概率（参考）：{_prob_text(p90)}")
     md.append("")
     if p90.get("p") is not None:
@@ -349,7 +348,9 @@ def _headline(r: ScoreResult, close: float, states: pd.Series, st: pd.DataFrame,
     s, a = st.loc[key], st.loc["all"]
     md.append(f"- 历史上处于「{name}」的 {int(s['days'])} 天（{int(s['episodes'])} 段）：之后 180 天上涨占比 {s['up180']:.0%}、平均 {s['mean180']:+.0%}；"
               f"365 天上涨占比 {s['up365']:.0%}、平均 {s['mean365']:+.0%}（{int(s['ep365'])} 段）。全部日子分别为 {a['up180']:.0%} / {a['up365']:.0%}。")
-    md += _dd_lines(r, ddp)
+    md += _dd_lines(r, ddp, near)
+    if mig:
+        md.append(f"- {migration.brief(mig)}明细见第 1 节。")
     if s["ep365"] < regime.MIN_EPISODES:
         md.append(f"- ⚠ 该状态历史上只有 {int(s['ep365'])} 段完整的一年后数据，统计参考价值有限。")
     else:
@@ -387,18 +388,34 @@ def _dd_text(ddp: list[dict]) -> str:
     return " / ".join(f"跌超 {x['thr']:.0%} 的概率 **{x['p']:.0%}**（历史平均 {x['base']:.0%}）" for x in ddp if x.get("p") is not None)
 
 
-def _dd_lines(r: ScoreResult, ddp: list[dict]) -> list[str]:
+def _dd_context(ddp: list[dict], near: list[dict]) -> list[str]:
+    """深跌概率的不确定性：参数区间 + 价格同样在平均成本附近的历史占比（日报与网页共用）。"""
+    d20 = next((x for x in ddp if x["thr"] == 0.2 and x.get("p") is not None), None)
+    if not d20:
+        return []
+    out = [f"这个概率很粗：因为历史上独立行情少，跌超 20% 的概率 90% 区间是 {d20['lo']:.0%}～{d20['hi']:.0%}，"
+           "而且区间不包括「这次和以往不同」的风险。"]
+    if near:
+        parts = "；".join(f"{x['since']} 年起 {x['days']} 天（{x['episodes']} 段）里跌超 20% 占 **{x['gt20']:.0%}**、跌超 30% 占 {x['gt30']:.0%}" for x in near)
+        txt = f"换个角度对照：价格跌到已实现价格（全网平均成本）的 {regime.NEAR_COST:g} 倍以下时，之后 90 天内——{parts}。"
+        if min(x["gt20"] for x in near) > d20["hi"]:
+            txt += "对照值高于模型区间，深跌风险宁可按对照值估计。"
+        out.append(txt)
+    return out
+
+
+def _dd_lines(r: ScoreResult, ddp: list[dict], near: list[dict]) -> list[str]:
     """深跌风险：周期层 + 趋势层 → 逻辑回归的概率。"""
     if not any(x.get("p") is not None for x in ddp):
         return []
     row = r.layers.loc[r.date]
     bt = regime.DD_BACKTEST
     return [f"- 90 天内最大跌幅（相对今天收盘，看途中最低点）{_dd_text(ddp)}。由周期层（{row['C']:+.2f}）和趋势层（{row['T']:+.2f}）估计："
-            "趋势向下时中途深跌明显更常见，但估值到了很低估档，不论趋势都很少再深跌。"
-            f"回测（2019 年起逐日样本外）技能分：跌超 20% {bt[0.2]['bss']:+.2f}（明显好于基准），跌超 30% {bt[0.3]['bss']:+.2f}（不显著）。"]
+            "趋势向下时中途深跌明显更常见，估值越低越少见。"
+            f"回测（2019 年起逐日样本外）技能分：跌超 20% {bt[0.2]['bss']:+.2f}（明显好于基准），跌超 30% {bt[0.3]['bss']:+.2f}（不显著）。"] + [f"- {x}" for x in _dd_context(ddp, near)[1:]]  # 区间已写在上面的风险档位里
 
 
-def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp: list[dict]) -> list[str]:
+def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp: list[dict], near: list[dict]) -> list[str]:
     bucket = regime.risk_bucket(r.layers.loc[r.date, "C"])
     bt = regime.DD_BACKTEST
     md = ["## 风险与波动", ""]
@@ -407,6 +424,7 @@ def _risk_section(r: ScoreResult, close: float, vol: dict, dr: pd.DataFrame, ddp
                f"深跌风险的高 / 中 / 低按跌超 20% 的概率分：≥ {regime.DD_LEVELS[0][0]:.0%} 高，≥ {regime.DD_LEVELS[1][0]:.0%} 中，其余低。"
                f"回测技能分：跌超 20% {bt[0.2]['bss']:+.2f}（原来按周期层分档统计为 {bt[0.2]['old']:+.2f}），"
                f"跌超 30% {bt[0.3]['bss']:+.2f}（原来 {bt[0.3]['old']:+.2f}，两者与基准之差都不显著）。", ""]
+        md += [f"- {x}" for x in _dd_context(ddp, near)] + [""]
     md += ["参考：按周期层分档的历史统计（不含趋势层；90 天内最大跌幅）：", "",
           "| | 周期层分档 | 最大跌幅中位数 | 最差一成的日子 | 跌超 20% 的占比 | 跌超 30% 的占比 |", "|---|---|---|---|---|---|"]
     for k, x in dr.iterrows():
@@ -603,10 +621,16 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     ddp = regime.drawdown_probability(r.layers, r.indicators["price"], d, EVAL_START)
     forward.record_dd(store, d, ddp, float(row["C"]), float(row["T"]))
     dd_ev = forward.evaluate_dd(store, r.indicators["price"], d)
-    md += _headline(r, close, states, st, vol, dr, probs, ddp)
+    near = regime.near_cost_stats(r.indicators, r.indicators["price"], d)
+    try:  # 迁移提示出错不影响日报
+        mig = migration.assess(r)
+    except Exception:  # noqa: BLE001
+        log.exception("钱包迁移提示失败")
+        mig = None
+    md += _headline(r, close, states, st, vol, dr, probs, ddp, near, mig)
     md.append("")
     md += _cycle_section(r, states, st)
-    md += _risk_section(r, close, vol, dr, ddp)
+    md += _risk_section(r, close, vol, dr, ddp, near)
     md += [forward.dd_brief(dd_ev), ""]
     md += _short_term(r, probs)
     if spos_vals is not None:
@@ -647,6 +671,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md.append("")
     md += _component_table("C", r, stale)
     md.append("")
+    if mig:
+        md += migration.section(mig)
 
     # 2. 趋势层
     lv = r.structure["levels"]
@@ -740,7 +766,9 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         "texts": r.latest_text, "notes": r.notes,
         "coverage": {l: float(row[f"{l}_coverage"]) for l in LAYERS},
         "vol": {k: v for k, v in vol.items() if k != "ranges"} | {"ranges": vol.get("ranges", [])},
-        "view": _view(store, r, stale, bullets, close, probs) | {"shortpos": _shortpos_view(spos_vals, spos_back)},
+        "view": _view(store, r, stale, bullets, close, probs) | {
+            "shortpos": _shortpos_view(spos_vals, spos_back), "migration": mig,
+            "dd": [{"thr": x["thr"], "lo": x.get("lo"), "hi": x.get("hi")} for x in ddp], "dd_context": _dd_context(ddp, near)},
     }
     rec = {
         "data_date": d.date(), "generated_at": utcnow(), "close": close, "composite": float(row["composite"]),

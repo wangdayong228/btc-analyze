@@ -181,7 +181,8 @@ def _dd_frame(layers: pd.DataFrame, price: pd.Series, start: pd.Timestamp, h: in
 
 def drawdown_probability(layers: pd.DataFrame, price: pd.Series, date: pd.Timestamp, start: pd.Timestamp,
                          h: int = DD_H, thresholds=DD_THRESHOLDS) -> list[dict]:
-    """日期 date 的"未来 h 天内最大跌幅超过 thr"的概率；只用 date 当天已经知道结果的样本（与网页 app.js 的 ddProb 一致）。"""
+    """日期 date 的"未来 h 天内最大跌幅超过 thr"的概率；只用 date 当天已经知道结果的样本（p、base 与网页 app.js 的 ddProb 一致）。
+    lo / hi 是概率的 90% 参数不确定区间（按 h 天分块），只反映历史段数少，不含"这次和以往不同"的风险。"""
     lay, dd = _dd_frame(layers, price, start, h)
     m = (lay.index <= date - pd.Timedelta(days=h)) & dd.notna().to_numpy()
     x_now = layers.loc[date, ["C", "T"]].to_numpy(dtype=float) if date in layers.index else np.full(2, np.nan)
@@ -190,8 +191,12 @@ def drawdown_probability(layers: pd.DataFrame, price: pd.Series, date: pd.Timest
         row = {"thr": thr, "p": None, "base": None, "n": int(m.sum())}
         if m.sum() >= prob.MIN_TRAIN and np.isfinite(x_now).all():
             y = (dd[m] < -thr).to_numpy(dtype=float)
-            w = prob.fit(lay.loc[m, ["C", "T"]].to_numpy(), y)
-            row.update(p=float(1 / (1 + np.exp(-(w[0] + x_now @ w[1:])))), base=float(y.mean()))
+            X = lay.loc[m, ["C", "T"]].to_numpy()
+            w = prob.fit(X, y)
+            eta = w[0] + x_now @ w[1:]
+            se = prob.linear_se(X, y, w, ((lay.index[m] - lay.index[0]).days // h).to_numpy(), x_now)
+            p, lo, hi = (float(1 / (1 + np.exp(-(eta + k * se)))) for k in (0, -1.645, 1.645))
+            row.update(p=p, base=float(y.mean()), lo=lo, hi=hi)
         out.append(row)
     return out
 
@@ -212,6 +217,26 @@ def drawdown_walk_forward(layers: pd.DataFrame, price: pd.Series, thr: float, st
         w = prob.fit(X[:cut[i]][m], y[:cut[i]][m], w)
         rows[idx[i]] = (1 / (1 + np.exp(-(w[0] + X[i] @ w[1:]))), y[:cut[i]][m].mean(), y[i])
     return pd.DataFrame.from_dict(rows, orient="index", columns=["p", "base", "y"])
+
+
+NEAR_COST = 1.05                                # 价格 < 已实现价格 × 这个倍数，算"跌到平均成本附近"
+NEAR_COST_SINCE = ("2013-01-01", "2018-01-01")  # 两个起点分开报：2014 年那轮深跌对结果影响很大
+
+
+def near_cost_stats(ind: pd.DataFrame, price: pd.Series, date: pd.Timestamp, h: int = DD_H) -> list[dict]:
+    """深跌概率的对照：今天价格在平均成本附近时，历史上同样情形的日子之后 h 天跌超各阈值的占比；不满足条件返回空。"""
+    ratio = ind["price"] / ind["realized_price"]
+    if not ratio.get(date, np.nan) < NEAR_COST:
+        return []
+    dd = _fwd_max_drawdown(_daily(price), h).reindex(ratio.index)
+    dd = dd[(ratio < NEAR_COST) & dd.notna() & (ratio.index <= date - pd.Timedelta(days=h))]
+    out = []
+    for since in NEAR_COST_SINCE:
+        x = dd[dd.index >= since]
+        if len(x):
+            out.append({"since": int(since[:4]), "days": len(x), "episodes": len(episodes(x.index)),
+                        **{f"gt{thr * 100:.0f}": float((x < -thr).mean()) for thr in DD_THRESHOLDS}})
+    return out
 
 
 def risk_bucket(c: float) -> str | None:

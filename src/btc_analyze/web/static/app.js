@@ -33,13 +33,14 @@
     String(text).split("**").forEach((part, i) => f.append(i % 2 ? el("strong", {}, part) : document.createTextNode(part)));
     return f;
   }
-  // 行内：**粗体**、*斜体*（全部按 textContent 写入）
+  // 行内：**粗体**、*斜体*、[文字](https 链接)（全部按 textContent 写入）
   function inlineMd(text) {
-    const f = document.createDocumentFragment(), re = /\*\*(.+?)\*\*|\*(.+?)\*/g;
+    const f = document.createDocumentFragment(), re = /\*\*(.+?)\*\*|\*(.+?)\*|\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g;
     let last = 0, m;
     while ((m = re.exec(text))) {
       if (m.index > last) f.append(text.slice(last, m.index));
-      f.append(m[1] != null ? el("strong", {}, m[1]) : el("em", {}, m[2]));
+      f.append(m[1] != null ? el("strong", {}, m[1]) : m[2] != null ? el("em", {}, m[2])
+        : el("a", { href: m[4], target: "_blank", rel: "noopener noreferrer" }, m[3]));
       last = re.lastIndex;
     }
     if (last < text.length) f.append(text.slice(last));
@@ -689,6 +690,20 @@
     return el("div", { class: "card" }, ...kids);
   }
 
+  // 链上数据受钱包迁移影响（内容来自 migration.py，与日报第 1 节一致）
+  function migrationCard(m) {
+    return el("div", { class: "card" }, el("h2", {}, "⚠ 链上数据受钱包迁移影响"),
+      el("p", {}, "交易所和大户正把币搬到新地址。币在自己的钱包之间移动，也会把「最后移动价格 / 时间」重置为移动当天，下面这些指标因此失真，迁移期间不要单独拿来判断。"),
+      el("ul", { class: "bul" },
+        el("li", {}, rich(m.impact)),
+        el("li", {}, `受影响的计分子项：${m.affected}。`), el("li", {}, `受影响的参考指标：${m.affected_other}。`),
+        m.traces ? el("li", {}, m.traces) : null),
+      el("h3", {}, "查到的迁移数量"),
+      table(["数量", "截至", "来源"], m.facts.map((f) => el("tr", {}, el("td", {}, rich(f.text)), el("td", { class: "nowrap" }, f.asof),
+        el("td", {}, el("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, f.source))))),
+      el("p", { class: "hint" }, `${m.checked} 人工查证，口径不同且互相重叠，不能相加。${m.stale ? "数字已超过两周未更新，请重新查证。" : ""}${m.next}`));
+  }
+
   async function render() {
     const d = S.sel, H = S.hist, date = dstr(d);
     const app = $("#app");
@@ -703,6 +718,8 @@
     const ddp = ddProb(d), d20 = ddp ? ddp.find((x) => x.thr === 0.2) : null;
     const level = ddLevel(d20 ? d20.p : NaN);
     const ddText = ddp ? ddp.map((x) => `跌超 ${pct(x.thr, false)} 的概率 ${pct(x.p, false)}（历史平均 ${pct(x.base, false)}）`).join("；") : null;
+    const ddCtx = (view && view.dd_context) || [];
+    const ddIv = ((view && view.dd) || []).find((x) => x.thr === 0.2);
     const levelColor = { 高: "var(--risk-high)", 中: "var(--risk-mid)", 低: "var(--risk-low)" }[level];
     const v30 = vol.ranges.find((x) => x.days === 30);
     const probs = Object.fromEntries(S.idx.prob.horizons.map((h) => [h, upProb(d, h)]));
@@ -726,7 +743,7 @@
     const stInfo = key ? S.idx.states.find((s) => s.key === key) : null;
     parts.push(el("div", { class: "hero" },
       tile("周期状态", stInfo ? stInfo.name : "数据不足", stInfo ? stInfo.desc : null, { hero: true, swatch: key ? stVar(key) : null }),
-      tile("90 天深跌风险", level, ddText ? `90 天内最大跌幅的概率，${ddText}。由周期层和趋势层估计。` : null,
+      tile("90 天深跌风险", level, ddText ? `90 天内最大跌幅的概率，${ddText}。由周期层和趋势层估计。${ddIv && fin(ddIv.lo) ? `样本少，跌超 20% 的概率 90% 区间 ${pct(ddIv.lo, false)}～${pct(ddIv.hi, false)}。` : ""}` : null,
         { swatch: levelColor || null }),
       tile("30 天波动（1σ）", v30 ? `±${((Math.exp(v30.sigma) - 1) * 100).toFixed(0)}%` : "—",
         v30 ? `${fmtP(v30.lo1)} ～ ${fmtP(v30.hi1)}（${vol.source.startsWith("DVOL") ? "DVOL" : "实现波动"}）` : null),
@@ -748,6 +765,9 @@
     if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天不显著）。");
     if (view) view.notes.forEach((n) => bl.push(n));
     parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
+
+    // 钱包迁移提示：只有迁移期间的存档日报才有
+    if (view && view.migration) parts.push(migrationCard(view.migration));
 
     // 短线位置（试用）：只有存档日报才有
     if (view && view.shortpos) parts.push(shortposCard(view.shortpos));
@@ -882,6 +902,7 @@
         ddText ? el("p", {}, `周期层 + 趋势层 → 逻辑回归（只用所选日期已知结果的历史）：${ddText}。`
           + `深跌风险按跌超 20% 的概率分档：≥ ${pct(S.idx.drawdown.levels[0][0], false)} 高，≥ ${pct(S.idx.drawdown.levels[1][0], false)} 中，其余低。`
           + `回测技能分：跌超 20% ${sc(S.idx.drawdown.backtest["0.2"].bss)}，跌超 30% ${sc(S.idx.drawdown.backtest["0.3"].bss)}（不显著）。`) : null,
+        ddCtx.length ? el("ul", { class: "bul" }, ddCtx.map((x) => el("li", {}, rich(x)))) : null,
         el("h3", {}, "参考：按周期层分档的历史统计（不含趋势层；90 天内最大跌幅）"),
         table(["周期层分档", "天数", "最大跌幅中位数", "最差一成的日子", "跌超 20% 的占比", "跌超 30% 的占比"], drRows, { numCols: [1, 2, 3, 4, 5] }),
         el("p", { class: "hint" }, "只统计所选日期之前、已走完 90 天的日子。")),

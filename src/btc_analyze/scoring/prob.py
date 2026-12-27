@@ -50,6 +50,19 @@ def fit(x: np.ndarray, up: np.ndarray, w0: np.ndarray | None = None) -> np.ndarr
     return w
 
 
+def linear_se(x: np.ndarray, up: np.ndarray, w: np.ndarray, block: np.ndarray, x_now: np.ndarray) -> float:
+    """x_now 处对数几率的标准误：按时间块聚类的稳健协方差，同一块里高度相关的日子只算一份证据。"""
+    X = np.column_stack([np.ones(len(x)), x])
+    reg = LAM * len(x) / 365 * np.r_[1e-6, np.ones(X.shape[1] - 1)]
+    p = 1 / (1 + np.exp(-(X @ w)))
+    bread = np.linalg.inv((X * (p * (1 - p))[:, None]).T @ X + np.diag(reg))
+    s = X * (up - p)[:, None]
+    ids = np.unique(block)
+    g = np.array([s[block == b].sum(axis=0) for b in ids])
+    v = np.r_[1.0, x_now]
+    return float(np.sqrt(v @ bread @ (g.T @ g) @ bread @ v * len(ids) / max(len(ids) - 1, 1)))
+
+
 def _prepare(composite: pd.Series, price: pd.Series, start: pd.Timestamp) -> tuple[pd.Series, pd.Series]:
     px = price.reindex(pd.date_range(price.index.min(), price.index.max(), freq="D")).ffill()
     c = composite[composite.index >= start].dropna()
