@@ -20,7 +20,7 @@ from btc_analyze import config, forward
 from btc_analyze.backtest import EVAL_START
 from btc_analyze.glossary import GLOSSARY
 from btc_analyze.scoring import CONCLUSIONS, CONF_REASONS, CONF_SIDE, load_indicators, load_weights, prob, regime
-from btc_analyze.scoring.components import COMPONENTS, LAYERS
+from btc_analyze.scoring.components import COMPONENTS, LAYERS, OFF_REASONS
 from btc_analyze.storage import Store, utcnow
 
 SITE_DIR = config.DATA_DIR / "site"
@@ -92,7 +92,7 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
         "conclusions": [[(-1e9 if not math.isfinite(th) else th), name] for th, name in CONCLUSIONS],
         "layers": [{"key": k, "name": v, "weight": lw.get(k)} for k, v in LAYERS.items()],
         "components": [{"key": c.key, "layer": c.layer, "label": c.label, "weight": float(cw.get(c.key, c.weight)),
-                        "rule": c.rule} for c in COMPONENTS],
+                        "rule": c.rule, "off": OFF_REASONS.get(c.key)} for c in COMPONENTS],
         "weights_version": winfo.get("version", ""),
         "confidence": {"side": CONF_SIDE, "reasons": CONF_REASONS},
         "prob": {"horizons": list(prob.HORIZONS), "lam": prob.LAM, "min_train": prob.MIN_TRAIN, "edge": prob.EDGE,

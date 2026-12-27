@@ -233,7 +233,7 @@
     const bt = S.idx.prob.backtest[String(pr.h)], e = S.idx.prob.edge, dlt = pr.p - pr.base;
     if (!bt) return null;
     if (dlt >= e) return `${pr.h} 天上涨概率比基准高 ${(dlt * 100).toFixed(0)} 个百分点：回测中这类日子之后实际上涨占比 ${pct(bt.high, false)}（同期全部日子 ${pct(bt.base, false)}）。`;
-    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨占比只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 7 段这样的行情。`;
+    if (dlt <= -e) return `${pr.h} 天上涨概率比基准低 ${(-dlt * 100).toFixed(0)} 个百分点（偏空）：回测中这类日子之后实际上涨占比只有 ${pct(bt.low, false)}（同期全部日子 ${pct(bt.base, false)}），但历史上只有约 6～7 段这样的行情。`;
     return `${pr.h} 天上涨概率与基准相差不到 ${(e * 100).toFixed(0)} 个百分点：没有明显的方向倾向。`;
   }
 
@@ -762,7 +762,7 @@
       if (s.ep365 < S.idx.thresholds.min_episodes) bl.push(`⚠ 该状态在此之前只有 ${s.ep365} 段完整的一年后数据，统计参考价值有限。`);
       else bl.push(`天数多不等于独立样本多，${s.ep365} 段行情才是实际的样本量；周期规律在 ETF 时代可能变化。`);
     }
-    if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天不显著）。");
+    if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天只略好）。");
     if (view) view.notes.forEach((n) => bl.push(n));
     parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
 
@@ -933,7 +933,7 @@
           el("td", {}, vc ? vc.text : el("span", { class: "muted" }, "—")),
           el("td", {}, zone),
           el("td", { class: `num ${signCls(v)}` }, fin(v) ? sc(v) : "缺数据"),
-          el("td", { class: "num" }, c.weight === 0 ? el("span", { class: "tag", title: "回测无效，只作参考展示" }, "不计分") : c.weight));
+          el("td", { class: "num" }, c.weight === 0 ? el("span", { class: "tag", title: c.off || "回测无效，只作参考展示" }, "不计分") : c.weight));
       });
       const bullets = view && view.bullets && view.bullets[l.key];
       return el("div", { class: "card" }, el("h2", {}, `${l.name}（${sc(H.layers[l.key][d])}）`),

@@ -10,13 +10,14 @@ import pandas as pd
 
 from btc_analyze import forward, migration
 from btc_analyze.glossary import GLOSSARY
-from btc_analyze.indicators import halving
 from btc_analyze.indicators.meta import META, fmt
 from btc_analyze.scoring import (
-    CONF_REASONS, CONF_SIDE, ScoreResult, conclusion, confidence_series, load_weights, prob, regime, shortmove,
-    shortpos,
+    CONF_REASONS, CONF_SIDE, LEGACY_WEIGHTS, ScoreResult, conclusion, confidence_series, layer_scores, load_weights, prob,
+    regime, shortmove, shortpos,
 )
-from btc_analyze.scoring.components import COMPONENTS, LAYERS, tone, zone_text
+from btc_analyze.scoring.components import (
+    COMPONENTS, LAYERS, OFF_REASONS, PATH_AHEAD, mvrv_curves, mvrv_path, tone, zone_text,
+)
 from btc_analyze.storage import Store, utcnow
 
 log = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ RAW_INDICATOR = {
     "pct_mayer_multiple": "mayer_multiple", "pct_two_year_ma_ratio": "two_year_ma_ratio",
     "pct_price_vs_wma_200": "price_vs_wma_200", "ahr999": "ahr999", "supply_in_profit": "supply_in_profit_pct",
     "cost_lines": "realized_price", "pi_cycle": "pi_cycle_ratio", "halving_phase": "days_since_halving",
-    "mvrv_overlay": "mvrv", "ma200": "ma_200d", "bull_band": "bull_band_position",
+    "mvrv_overlay": "mvrv", "mvrv_path": "mvrv", "ma200": "ma_200d", "bull_band": "bull_band_position",
     "funding": "funding_rate_7d_avg", "basis": "basis_quarter_annualized", "oi_change": "oi_7d_change_pct",
     "fear_greed": "fear_greed", "ls_ratio": "global_ls_account_ratio", "stablecoin": "stablecoin_30d_change_pct",
     "cb_premium": "coinbase_premium_7d_avg", "dxy": "dxy_30d_change_pct", "m2": "m2_yoy_pct", "etf_flow": "etf_flow_30d_pct",
@@ -57,6 +58,10 @@ def _raw_text(key: str, r: ScoreResult, date: pd.Timestamp, stale: dict) -> str:
         txt = f"减半后第 {v:.0f} 天" if np.isfinite(v) else "—"
     elif key == "mvrv_overlay":
         txt = f"当前 / 以往各轮同月 {v:.2f}" if np.isfinite(v) else "—"
+    elif key == "mvrv_path":
+        parts = [r.raw[k].get(date, np.nan) for k in ("mvrv_path_gap", "mvrv_path_move")]
+        txt = (f"同位置差距 {np.expm1(parts[0]):+.1%}，往轮后续 {np.expm1(parts[1]):+.0%}，合计 {np.expm1(v):+.0%}"
+               if np.isfinite(v) else "—")
     elif key == "ma200":
         txt = f"价格 / 200 日均线 {v:.2f}" if np.isfinite(v) else "—"
     elif key == "bull_band":
@@ -72,6 +77,21 @@ DOTS = {2: "🟢🟢", 1: "🟢", 0: "⚪", -1: "🔴", -2: "🔴🔴"}
 COLOR_LEGEND = ("颜色：🟢🟢 强烈偏多 / 🟢 偏多 / ⚪ 中性 / 🔴 偏空 / 🔴🔴 强烈偏空。只表示该子项自身的偏向"
                 "（逆向指标已换算好方向，如恐惧越深越绿），不是买卖建议；结论看各层加权后的周期状态。"
                 "各子项的完整区间见文末附录。")
+
+
+def _path_lines(r: ScoreResult) -> list[str]:
+    """MVRV 路径引力的两段来源：同位置差距、往轮后续路径。"""
+    d, m = r.date, r.indicators["mvrv"]
+    x = mvrv_path(m).loc[d]
+    if not np.isfinite(x["total"]):
+        return []
+    curves = mvrv_curves(m.loc[:d])
+    h = max(curves)
+    n = (d - h).days
+    at = lambda k: " / ".join(f"{p.year} 轮 {c[k]:.2f}" for p, c in curves.items() if p < h and k in c.index)  # noqa: E731
+    return [f"- MVRV 同位置差距：减半后第 {n} 天，本轮 {m[d]:.2f}，往轮同一天均值 {x['ref']:.2f}（{at(n)}）→ 要靠拢往轮需 {np.expm1(x['gap']):+.1%}",
+            f"- MVRV 往轮后续路径：往轮再过 {PATH_AHEAD} 天均值 {x['ref_next']:.2f}（{at(n + PATH_AHEAD)}）→ 往轮从这里又走了 {np.expm1(x['move']):+.0%}。"
+            "两段合起来是「MVRV 路径引力」；往轮只有 3 轮，均值是参照，不是目标价"]
 
 
 def _zone(key: str, r: ScoreResult, d: pd.Timestamp) -> tuple[str, int | None]:
@@ -99,7 +119,7 @@ def _component_table(layer: str, r: ScoreResult, stale: dict) -> list[str]:
                 off += 1
             else:
                 count[int(np.sign(t))] += 1
-        wtxt = "不计分（回测无效）" if w == 0 else f"{w:g}"
+        wtxt = f"不计分（{OFF_REASONS.get(c.key, '回测无效')}）" if w == 0 else f"{w:g}"
         rows.append(f"| {c.label} | {_raw_text(c.key, r, d, stale)} | {zone} | {_sc(v) if np.isfinite(v) else '缺数据'} | {wtxt} |")
     head = f"计分子项：🟢 偏多 {count[1]} · ⚪ 中性 {count[0]} · 🔴 偏空 {count[-1]}" + (f"（另有 {off} 项不计分，只作参考）" if off else "")
     return [head, ""] + rows
@@ -450,7 +470,8 @@ def _prob_lines(probs: list[dict]) -> list[str]:
     tilt = []
     for x in sorted(probs, key=lambda x: -x["h"]):
         bt = prob.BACKTEST.get(x["h"], {})
-        ev = f"技能分 {bt['bss']:+.2f}，" + ("明显好于基准" if bt["significant"] else "与基准差别不显著，只作参考") if bt else "—"
+        ev = f"技能分 {bt['bss']:+.2f}，" + ("与基准差别不显著，只作参考" if not bt["significant"] else
+                                               "明显好于基准" if bt["bss"] >= prob.CLEAR_BSS else "略好于基准，只作参考") if bt else "—"
         if x.get("p") is None:
             md.append(f"| {x['h']} 天 | — | — | {ev} |")
             continue
@@ -472,7 +493,7 @@ def _short_term(r: ScoreResult, probs: list[dict]) -> list[str]:
     md += ["", "| 层 | 得分 | 权重 | 数据覆盖 |", "|---|---|---|---|"]
     for l, name in LAYERS.items():
         md.append(f"| {name} {l} | {_sc(row[l])} | {r.layer_weights.get(l, 0):.0%} | {row[f'{l}_coverage']:.0%} |")
-    md += ["", f"权重版本：{r.weights_info.get('version', '')}（来自 P5 回测，详见 README）。标为「不计分」的子项回测无效，只作参考展示。", ""]
+    md += ["", f"权重版本：{r.weights_info.get('version', '')}（来自回测，详见 README）。标为「不计分」的子项不影响分数，只作参考展示。", ""]
     return md
 
 
@@ -564,7 +585,8 @@ def _view(store: Store, r: ScoreResult, stale: dict, bullets: dict, close: float
         raw = r.raw[c.key].get(d, np.nan) if c.key in r.raw else np.nan
         comps.append({"key": c.key, "layer": c.layer, "label": c.label, "text": _raw_text(c.key, r, d, stale),
                       "zone": zone_text(c.key, v, raw), "tone": tone(v),
-                      "score": None if not np.isfinite(v) else float(v), "weight": float(cw.get(c.key, c.weight))})
+                      "score": None if not np.isfinite(v) else float(v), "weight": float(cw.get(c.key, c.weight)),
+                      "off": OFF_REASONS.get(c.key)})
     kl = r.structure.get("key_levels", {})
     lv = lambda c: {"price": float(c["price"]), "distance_pct": float(c["distance_pct"]),  # noqa: E731
                     "score": float(c["score"]), "sources": list(c["sources"])}
@@ -620,6 +642,15 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         spos_vals, spos_back, spos = None, [], None
     ddp = regime.drawdown_probability(r.layers, r.indicators["price"], d, EVAL_START)
     forward.record_dd(store, d, ddp, float(row["C"]), float(row["T"]))
+    try:  # 旧版对照出错不影响日报
+        old = layer_scores(r.components, {**load_weights()[0], **LEGACY_WEIGHTS}, r.layer_weights)
+        forward.record_legacy(store, d, prob.up_probability(old["composite"], r.indicators["price"], d, EVAL_START),
+                              regime.drawdown_probability(old, r.indicators["price"], d, EVAL_START),
+                              r.weights_info.get("version", ""))
+        legacy = forward.evaluate_legacy(store, r.indicators["price"], d)
+    except Exception:  # noqa: BLE001
+        log.exception("旧版对照失败")
+        legacy = None
     dd_ev = forward.evaluate_dd(store, r.indicators["price"], d)
     near = regime.near_cost_stats(r.indicators, r.indicators["price"], d)
     try:  # 迁移提示出错不影响日报
@@ -648,13 +679,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     i0 = len(md)
     md.append(f"- 距 {int(g('halving_cycle')) if np.isfinite(g('halving_cycle')) else ''} 年减半 {fmt('days_since_halving', g('days_since_halving'))} 天（第 {fmt('months_since_halving', g('months_since_halving'))} 个月）；"
               f"距历史高点 {fmt('ath', g('ath'))} 已 {fmt('days_since_ath', g('days_since_ath'))} 天，回撤 {fmt('drawdown_from_ath', g('drawdown_from_ath'))}")
-    ov = store.con.execute("SELECT * FROM halving_overlay").df()
-    hs = halving.summary(ov, "month_last") if not ov.empty else {}
-    if hs:
-        hist = " / ".join(f"{h['cycle']} 轮 {h['value_at_offset']:.2f}" for h in hs["history"] if h["value_at_offset"] is not None)
-        later = " / ".join(f"{h['cycle']} 轮 {h['change_6']:+.2f}" for h in hs["history"] if h.get("change_6") is not None)
-        md.append(f"- MVRV 减半叠加（v2，月末值）：本轮减半后第 {hs['offset']} 月 MVRV = {hs['value']:.2f}；历史同期 {hist}；"
-                  f"历史各轮此后 6 个月 MVRV 变化 {later}")
+    md += _path_lines(r)
     lines = []
     for k, label in (("wma_200", "200 周均线"), ("realized_price", "已实现价格"), ("sth_realized_price", "STH 成本"),
                      ("lth_realized_price", "LTH 成本"), ("cvdd", "CVDD"), ("balanced_price", "Balanced 价格")):
@@ -748,6 +773,8 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     md.append("")
     md += forward.section(fwd)
     md += forward.dd_section(dd_ev)
+    if legacy is not None:
+        md += forward.legacy_section(legacy)
     if shadow is not None:
         md += forward.shadow_section(shadow)
     if spos is not None:

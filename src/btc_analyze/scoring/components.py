@@ -119,6 +119,9 @@ SCORE_NAMES: dict[str, dict[float, str]] = {
     "ma200": {2: "均线上方且均线上行", 1: "均线上方但均线下行", -1: "均线下方但均线上行", -2: "均线下方且均线下行"},
     "bull_band": {2: "支撑带上方", 0: "支撑带内", -2: "支撑带下方"},
 }
+# 权重为 0 的子项默认是回测无效；例外在这里说明
+OFF_REASONS = {"mvrv_overlay": "旧版，留作对照"}
+PATH_AHEAD = 90   # MVRV 路径引力：看往轮同一位置之后多少天（与主要预测期限一致）
 GENERIC_NAMES = {2: "强烈偏多", 1: "偏多", 0: "中性", -1: "偏空", -2: "强烈偏空"}
 
 
@@ -155,8 +158,11 @@ COMPONENTS: list[Component] = [
     Component("pi_cycle", "C", "Pi Cycle", 1.0, "pi_cycle_ratio", ZONES["pi_cycle"].rule()),
     Component("halving_phase", "C", "减半周期位置", 1.0, "days_since_halving",
               ZONES["halving_phase"].rule() + "；历次顶部在 518～550 天、底部在 870～950 天"),
-    Component("mvrv_overlay", "C", "MVRV 减半叠加 v2", 0.5, "mvrv（各轮减半后同月对比）",
-              "当前 MVRV / 以往各轮同月均值：" + ZONES["mvrv_overlay"].rule()),
+    Component("mvrv_path", "C", "MVRV 路径引力", 1.0, "mvrv（各轮减半后按天对齐）",
+              f"同位置差距（往轮减半后同一天的 MVRV 均值比当前高多少）+ 往轮后续路径（往轮此后 {PATH_AHEAD} 天又走了多少），两段取对数相加，"
+              "除以该值近 4 年的均方根，限制在 ±1 内再 ×2；正 = 当前低于往轮接下来的位置"),
+    Component("mvrv_overlay", "C", "MVRV 减半叠加 v2（旧版）", 0.0, "mvrv（各轮减半后同月对比）",
+              "当前 MVRV / 以往各轮同月均值：" + ZONES["mvrv_overlay"].rule() + "。2026-12-27 起由「MVRV 路径引力」取代，不计分，只用来算旧版概率作对照"),
     Component("ma200", "T", "200 日均线", 1.0, "price, ma_200d",
               "价格在上且均线 20 日上行 +2，在上但下行 +1，在下但上行 -1，在下且下行 -2"),
     Component("bull_band", "T", "牛市支撑带", 1.0, "bull_band_position", "带上方 +2，带内 0，带下方 -2"),
@@ -220,6 +226,50 @@ def _mvrv_overlay(mvrv: pd.Series) -> pd.Series:
     return out
 
 
+def mvrv_curves(mvrv: pd.Series) -> dict[pd.Timestamp, pd.Series]:
+    """各轮减半后的 MVRV 曲线：index = 减半后第几天（0 起）。"""
+    s, out = mvrv.dropna(), {}
+    if s.empty:
+        return out
+    s = s.reindex(pd.date_range(s.index.min(), s.index.max(), freq="D")).ffill(limit=10)
+    for h, nxt in zip(HALVINGS, [*HALVINGS[1:], None]):
+        c = s[(s.index >= h) & ((s.index < nxt) if nxt is not None else True)]
+        if len(c):
+            out[h] = pd.Series(c.to_numpy(), index=(c.index - h).days)
+    return out
+
+
+def mvrv_path(mvrv: pd.Series, ahead: int = PATH_AHEAD) -> pd.DataFrame:
+    """MVRV 路径引力：把各轮从减半日起按天对齐，当前 MVRV 与以往各轮均值比较。只用已走完的往轮，没有未来数据。
+
+    gap = ln(往轮同一天均值 / 当前)：本轮会不会向往轮同位置靠拢；
+    move = ln(往轮 ahead 天后均值 / 往轮同一天均值)：往轮从这里又走了多少；
+    total = gap + move = ln(往轮 ahead 天后均值 / 当前)。
+    往轮均值只算到最短一轮的长度，超出后停在最后一天。"""
+    curves = mvrv_curves(mvrv)
+    out = pd.DataFrame(np.nan, index=mvrv.index, columns=["ref", "ref_next", "gap", "move", "total"])
+    for h, cur in curves.items():
+        prev = [curves[p] for p in curves if p < h]
+        if not prev:
+            continue
+        n = min(len(c) for c in prev)
+        ref = pd.concat([c.iloc[:n] for c in prev], axis=1).mean(axis=1)
+        day = pd.Series(cur.index, index=h + pd.to_timedelta(cur.index, unit="D"))
+        day = day[day.index.isin(out.index)]
+        out.loc[day.index, "ref"] = day.clip(upper=n - 1).map(ref)
+        out.loc[day.index, "ref_next"] = (day + ahead).clip(upper=n - 1).map(ref)
+    out["gap"] = np.log(out["ref"] / mvrv)
+    out["move"] = np.log(out["ref_next"] / out["ref"])
+    out["total"] = out["gap"] + out["move"]
+    return out
+
+
+def path_score(total: pd.Series, window: int = 4 * 365) -> pd.Series:
+    """路径引力 → 连续分数：除以截至当天、最近 window 天的均方根，限制在 ±1 内再 ×2。"""
+    rms = np.sqrt((total ** 2).rolling(window, min_periods=365).mean())
+    return 2 * (total / rms).clip(-1, 1)
+
+
 def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """ind：index 为日期、列为指标名的宽表（已按需前向填充）。返回 (分数, 用于展示的原始值)。"""
     g = lambda k: ind[k] if k in ind else pd.Series(np.nan, index=ind.index)  # noqa: E731
@@ -248,6 +298,9 @@ def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     ov = _mvrv_overlay(g("mvrv"))
     sc["mvrv_overlay"] = ZONES["mvrv_overlay"].score(ov)
     raw["mvrv_overlay"] = ov
+    path = mvrv_path(g("mvrv"))
+    sc["mvrv_path"] = path_score(path["total"])
+    raw["mvrv_path"], raw["mvrv_path_gap"], raw["mvrv_path_move"] = path["total"], path["gap"], path["move"]
 
     ma = g("ma_200d")
     slope_up = ma > ma.shift(20)

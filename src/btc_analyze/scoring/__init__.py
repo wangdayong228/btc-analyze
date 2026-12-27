@@ -24,6 +24,9 @@ from btc_analyze.storage import Store
 
 log = logging.getLogger(__name__)
 
+# 2026-12-27 换成 MVRV 路径引力之前的子项权重，只用来算旧版概率作影子对照（forward.record_legacy）
+LEGACY_WEIGHTS = {"mvrv_path": 0.0, "mvrv_overlay": 0.5}
+
 WEIGHTS_FILE = Path(__file__).with_name("weights.json")
 
 

@@ -164,8 +164,8 @@ DD_H = 90
 DD_THRESHOLDS = (0.2, 0.3)
 DD_LEVELS = ((0.4, "高"), (0.2, "中"), (0.0, "低"))   # 按"跌超 20%"的概率分档；全部日子约 33%
 # 回测第 10 节（2019 年起逐日样本外）：bss = Brier 技能分（对基准率），old = 原周期层分档频率的技能分
-DD_BACKTEST = {0.2: {"bss": 0.150, "old": 0.068, "significant": True},
-               0.3: {"bss": 0.087, "old": 0.035, "significant": False}}
+DD_BACKTEST = {0.2: {"bss": 0.201, "old": 0.082, "significant": True},
+               0.3: {"bss": 0.110, "old": 0.057, "significant": False}}
 
 
 def dd_level(p20: float | None) -> str:

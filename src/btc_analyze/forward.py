@@ -12,6 +12,11 @@
 但日报只展示到期成绩、不展示当天概率（网页不显示）。事先定好的转正规则：7 天"跌超 10%"已到期至少 SHADOW_DECIDE_DAYS 天后，
 "DVOL + 多空人数比"的 Brier 比"只用 DVOL"低、且差值的 90% 区间不含 0，才考虑在日报里展示。
 
+旧版对照（也在 shadow_forecasts 表，model = LEGACY_MODEL）：2026-12-27 周期层的 MVRV 子项由「减半叠加」换成「路径引力」，
+旧版的上涨概率和深跌概率继续每天存档、不展示，到期后与同一天的正式概率比 Brier。只存正式概率由新版给出的日子。
+事先定好的规则：90 天期限已到期满 LEGACY_DECIDE_DAYS 天后，90 天上涨或跌超 20% 任一项旧版明显更准（差值 90% 区间不含 0）就考虑换回；
+两项都是新版更准或分不出高下则保留新版。
+
 深跌概率（dd_forecasts 表）：日报的 90 天深跌风险（scoring/regime.py 的 drawdown_probability），每天第一次的概率原样存档。
 到期（数据日 + 90 天的收盘价已知）后，发生 = 这 90 天里收盘最低点比数据日收盘低 thr 以上，与回测口径一致（用收盘价，不用盘中最低价）。
 打分方法与上涨概率相同。这个模型是 2026-12-13 从 6 个方案里看过结果后选的，前向成绩是检验它的主要依据。
@@ -326,6 +331,77 @@ def record_shadow(store: Store, date: pd.Timestamp, probs: list[dict], now: date
                    key + [float(x["p"]), float(x["base"]), ver, now, on_time])
         n += 1
     return n
+
+
+LEGACY_MODEL = "mvrv_overlay_v2"
+LEGACY_DECIDE_DAYS = MIN_EFF * 90   # 90 天期限约 5 段独立样本
+LEGACY_EVENTS = {(90, "up"): "90 天上涨", (90, "dd20"): "90 天跌超 20%", (90, "dd30"): "90 天跌超 30%", (30, "up"): "30 天上涨"}
+
+
+def record_legacy(store: Store, date: pd.Timestamp, probs: list[dict], ddp: list[dict], weights_version: str,
+                  now: datetime | None = None) -> int:
+    """存档旧版概率。date 当天的正式概率若是换版前存下的（权重版本不同），新旧无从比较，不存。"""
+    if store._scalar("SELECT count(*) FROM forecasts WHERE data_date=? AND weights_version=?", [date.date(), weights_version]) == 0:
+        return 0
+    rows = [{"h": x["h"], "event": "up", "p": x["p"], "base": x["base"]} for x in probs if x.get("p") is not None]
+    rows += [{"h": regime.DD_H, "event": f"dd{x['thr'] * 100:.0f}", "p": x["p"], "base": x["base"]} for x in ddp if x.get("p") is not None]
+    return record_shadow(store, date, [{**x, "model": LEGACY_MODEL} for x in rows], now)
+
+
+def evaluate_legacy(store: Store, price: pd.Series, as_of: pd.Timestamp) -> dict:
+    """旧版与正式概率截至 as_of 的对比：同一天、都按时、已到期的预测，diff = 正式版 Brier − 旧版 Brier（负 = 新版更准）。"""
+    out: dict = {"first": None, "rows": []}
+    old = store.con.execute("SELECT data_date, h, event, p FROM shadow_forecasts WHERE model=? AND on_time ORDER BY data_date",
+                            [LEGACY_MODEL]).df()
+    old["data_date"] = pd.to_datetime(old["data_date"])
+    old = old[old["data_date"] <= as_of]
+    if old.empty:
+        return out
+    out["first"] = old["data_date"].min()
+    up, dd = load(store), load_dd(store)
+    dd = dd.assign(event=[f"dd{t * 100:.0f}" for t in dd["thr"]]) if not dd.empty else dd
+    new = pd.concat([x[x["on_time"]][["data_date", "h", "event", "p"]] for x in (up.assign(event="up"), dd) if not x.empty])
+    px = regime._daily(price.loc[:as_of])
+    for (h, ev), name in LEGACY_EVENTS.items():
+        g = old[(old["h"] == h) & (old["event"] == ev)].merge(new, on=["data_date", "h", "event"], suffixes=("_old", "_new"))
+        due = g["data_date"] + pd.Timedelta(days=h)
+        done = g[due <= as_of]
+        row = {"h": h, "event": ev, "name": name, "recorded": len(g), "resolved": len(done), "eff": len(done) / h,
+               "next_due": due[due > as_of].min() if (due > as_of).any() else None}
+        if len(done):
+            if ev == "up":
+                y = [px.loc[d + pd.Timedelta(days=h)] > px.loc[d] for d in done["data_date"]]
+            else:
+                thr = float(ev[2:]) / 100
+                y = [px.loc[d + pd.Timedelta(days=1): d + pd.Timedelta(days=h)].min() / px.loc[d] - 1 < -thr for d in done["data_date"]]
+            y = np.array(y, dtype=float)
+            bn, bo = (done["p_new"].to_numpy() - y) ** 2, (done["p_old"].to_numpy() - y) ** 2
+            row |= {"rate": float(y.mean()), "brier_new": float(bn.mean()), "brier_old": float(bo.mean()),
+                    "diff": float((bn - bo).mean()), "ci": _diff_ci(bn - bo, h)}
+        out["rows"].append(row)
+    return out
+
+
+def legacy_section(ev: dict) -> list[str]:
+    """第 9 节里的新旧版对照（不展示旧版当天概率）。"""
+    md = ["### 新旧版对照：MVRV 路径引力 vs 旧版减半叠加（只记录、不展示旧版概率）",
+          "- 2026-12-27 起周期层用「MVRV 路径引力」取代「MVRV 减半叠加」。旧版概率每天照算存档，到期后与同一天的正式概率比谁更准。"]
+    if not ev["first"]:
+        return md + ["- 还没有记录：从正式概率第一次由新版给出的那天开始。", ""]
+    md.append(f"- 规则（事先定好）：90 天期限已到期满 {LEGACY_DECIDE_DAYS} 天后，「90 天上涨」或「90 天跌超 20%」任一项旧版明显更准"
+              "（Brier 差值的 90% 区间整个在 0 以上）就考虑换回，否则保留新版。")
+    rows = []
+    for x in ev["rows"]:
+        if not x["resolved"]:
+            rows.append(f"| {x['name']} | {x['recorded']} | 0 | {_due_text(x)} | — | — |")
+            continue
+        lo, hi = x["ci"]
+        ci = "样本太少" if not np.isfinite(lo) else f"[{lo:+.4f}, {hi:+.4f}]"
+        flag = "" if x["eff"] >= MIN_EFF else f"（约 {x['eff']:.1f} 段，样本不足）"
+        rows.append(f"| {x['name']} | {x['recorded']} | {x['resolved']} | {x['rate']:.0%} | {x['brier_new']:.4f} / {x['brier_old']:.4f} | "
+                    f"{x['diff']:+.4f} {ci}{flag} |")
+    return md + ["", "| 预测 | 已记录 | 已到期 | 实际发生占比 | Brier：新版 / 旧版（低 = 准） | 新版 − 旧版（负 = 新版更准） |",
+                 "|---|---|---|---|---|---|", *rows, ""]
 
 
 def _diff_ci(x: np.ndarray, block: int, reps: int = 1000, seed: int = 0) -> tuple[float, float]:

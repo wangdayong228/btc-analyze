@@ -19,7 +19,7 @@ CHECKED = pd.Timestamp("2026-12-27")
 STALE_DAYS = 14
 
 # 打分里受影响的子项；其余周期层子项只用价格、挖矿收入或日历
-AFFECTED = ("pct_mvrv_z", "pct_nupl", "supply_in_profit", "cost_lines", "mvrv_overlay")
+AFFECTED = ("pct_mvrv_z", "pct_nupl", "supply_in_profit", "cost_lines", "mvrv_path")
 AFFECTED_OTHER = "LTH / STH 成本、LTH 供应、SOPR、CVDD、Balanced 价格、筹码集中度、交易所余额与净流入"
 
 FACTS = [
