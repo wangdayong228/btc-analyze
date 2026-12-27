@@ -79,18 +79,47 @@ COLOR_LEGEND = ("颜色：🟢🟢 强烈偏多 / 🟢 偏多 / ⚪ 中性 / �
                 "各子项的完整区间见文末附录。")
 
 
-def _path_lines(r: ScoreResult) -> list[str]:
-    """MVRV 路径引力的两段来源：同位置差距、往轮后续路径。"""
-    d, m = r.date, r.indicators["mvrv"]
+COST_LINES = (("wma_200", "200 周均线"), ("realized_price", "已实现价格"), ("sth_realized_price", "STH 成本"),
+              ("lth_realized_price", "LTH 成本"), ("cvdd", "CVDD"), ("balanced_price", "Balanced 价格"))
+
+
+def _cycle_detail(r: ScoreResult, close: float, stale: dict) -> dict:
+    """周期层明细（成本线、MVRV 与往轮对比、距减半和高点、筹码集中度）。日报文字和网页总览都从这里取数。"""
+    d, ind = r.date, r.indicators
+
+    def g(k: str) -> float | None:
+        v = float(ind[k].get(d, np.nan)) if k in ind else np.nan
+        return v if np.isfinite(v) else None
+
+    cost = [{"key": k, "label": label, "value": v, "dist": close / v - 1,
+             "stale": f"{stale[k]:%m-%d}" if k in stale else None}
+            for k, label in COST_LINES if (v := g(k))]
+
+    mvrv, m = None, ind["mvrv"]
     x = mvrv_path(m).loc[d]
-    if not np.isfinite(x["total"]):
+    if np.isfinite(x["total"]):
+        curves = mvrv_curves(m.loc[:d])
+        h = max(curves)
+        n = (d - h).days
+        at = lambda c, k: float(c[k]) if k in c.index and np.isfinite(c[k]) else None  # noqa: E731
+        mvrv = {"day": n, "ahead": PATH_AHEAD, "now": float(m[d]), "ref": float(x["ref"]), "ref_next": float(x["ref_next"]),
+                "gap": float(np.expm1(x["gap"])), "move": float(np.expm1(x["move"])), "total": float(np.expm1(x["total"])),
+                "cycles": [{"year": p.year, "at": at(c, n), "next": at(c, n + PATH_AHEAD)} for p, c in curves.items() if p < h]}
+
+    cd = ind["chip_density_5pct"].dropna() if "chip_density_5pct" in ind else pd.Series(dtype=float)
+    chips = {"now": float(cd.iloc[-1]), "avg7": float(cd.tail(7).mean()), "days": min(len(cd), 7)} if len(cd) else None
+    return {"cost": cost, "mvrv": mvrv, "chips": chips,
+            "pos": {k: g(k) for k in ("halving_cycle", "days_since_halving", "months_since_halving",
+                                      "ath", "days_since_ath", "drawdown_from_ath")}}
+
+
+def _path_lines(x: dict | None) -> list[str]:
+    """MVRV 路径引力的两段来源：同位置差距、往轮后续路径。"""
+    if x is None:
         return []
-    curves = mvrv_curves(m.loc[:d])
-    h = max(curves)
-    n = (d - h).days
-    at = lambda k: " / ".join(f"{p.year} 轮 {c[k]:.2f}" for p, c in curves.items() if p < h and k in c.index)  # noqa: E731
-    return [f"- MVRV 同位置差距：减半后第 {n} 天，本轮 {m[d]:.2f}，往轮同一天均值 {x['ref']:.2f}（{at(n)}）→ 要靠拢往轮需 {np.expm1(x['gap']):+.1%}",
-            f"- MVRV 往轮后续路径：往轮再过 {PATH_AHEAD} 天均值 {x['ref_next']:.2f}（{at(n + PATH_AHEAD)}）→ 往轮从这里又走了 {np.expm1(x['move']):+.0%}。"
+    at = lambda k: " / ".join(f"{c['year']} 轮 {c[k]:.2f}" for c in x["cycles"] if c[k] is not None)  # noqa: E731
+    return [f"- MVRV 同位置差距：减半后第 {x['day']} 天，本轮 {x['now']:.2f}，往轮同一天均值 {x['ref']:.2f}（{at('at')}）→ 要靠拢往轮需 {x['gap']:+.1%}",
+            f"- MVRV 往轮后续路径：往轮再过 {x['ahead']} 天均值 {x['ref_next']:.2f}（{at('next')}）→ 往轮从这里又走了 {x['move']:+.0%}。"
             "两段合起来是「MVRV 路径引力」；往轮只有 3 轮，均值是参照，不是目标价"]
 
 
@@ -679,19 +708,12 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
     i0 = len(md)
     md.append(f"- 距 {int(g('halving_cycle')) if np.isfinite(g('halving_cycle')) else ''} 年减半 {fmt('days_since_halving', g('days_since_halving'))} 天（第 {fmt('months_since_halving', g('months_since_halving'))} 个月）；"
               f"距历史高点 {fmt('ath', g('ath'))} 已 {fmt('days_since_ath', g('days_since_ath'))} 天，回撤 {fmt('drawdown_from_ath', g('drawdown_from_ath'))}")
-    md += _path_lines(r)
-    lines = []
-    for k, label in (("wma_200", "200 周均线"), ("realized_price", "已实现价格"), ("sth_realized_price", "STH 成本"),
-                     ("lth_realized_price", "LTH 成本"), ("cvdd", "CVDD"), ("balanced_price", "Balanced 价格")):
-        v = g(k)
-        if np.isfinite(v):
-            lines.append(f"{label} {_p(v)}（{(close / v - 1) * 100:+.1f}%）")
-    md.append("- 价格 vs 成本线：" + "；".join(lines))
-    cd = r.indicators["chip_density_5pct"].dropna() if "chip_density_5pct" in r.indicators else pd.Series(dtype=float)
-    if len(cd):
-        sma = cd.tail(7).mean()
-        note = "（数据不足 7 天，暂按已有天数平均）" if len(cd) < 7 else ""
-        md.append(f"- 筹码集中度 ±5%：{cd.iloc[-1]:.2f}%，7 日均 {sma:.2f}%{note}")
+    cyc = _cycle_detail(r, close, stale)
+    md += _path_lines(cyc["mvrv"])
+    md.append("- 价格 vs 成本线：" + "；".join(f"{x['label']} {_p(x['value'])}（{x['dist'] * 100:+.1f}%）" for x in cyc["cost"]))
+    if cd := cyc["chips"]:
+        note = "（数据不足 7 天，暂按已有天数平均）" if cd["days"] < 7 else ""
+        md.append(f"- 筹码集中度 ±5%：{cd['now']:.2f}%，7 日均 {cd['avg7']:.2f}%{note}")
     bullets = {"C": [x[2:] for x in md[i0:] if x.startswith("- ")]}
     md.append("")
     md += _component_table("C", r, stale)
@@ -794,7 +816,7 @@ def build(store: Store, r: ScoreResult) -> tuple[str, dict]:
         "coverage": {l: float(row[f"{l}_coverage"]) for l in LAYERS},
         "vol": {k: v for k, v in vol.items() if k != "ranges"} | {"ranges": vol.get("ranges", [])},
         "view": _view(store, r, stale, bullets, close, probs) | {
-            "shortpos": _shortpos_view(spos_vals, spos_back), "migration": mig,
+            "shortpos": _shortpos_view(spos_vals, spos_back), "migration": mig, "cycle": cyc,
             "dd": [{"thr": x["thr"], "lo": x.get("lo"), "hi": x.get("hi")} for x in ddp], "dd_context": _dd_context(ddp, near)},
     }
     rec = {

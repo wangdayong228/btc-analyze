@@ -619,7 +619,7 @@
       const gap = mine.up - p90.p;
       txt += `同类日子的实际上涨占比比该日的概率（${pct(p90.p, false)}）${gap < 0 ? "低" : "高"} ${Math.abs(gap * 100).toFixed(0)} 个百分点，概率可能偏${gap < 0 ? "乐观" : "悲观"}。`;
     }
-    return el("div", { class: "card" },
+    return el("div", { class: "card", "data-nav": "综合分" },
       el("h2", {}, "综合分拆解"),
       el("div", { class: "chart-wrap" }, svg),
       el("p", {}, rich(txt)),
@@ -687,12 +687,97 @@
       + (sp.tiers === 5 ? "档位分五档：↓↓ 很低、↓ 低、中、↑ 高、↑↑ 很高（分位 20% / 40% / 60% / 80% 划分）；" : "档位后的 ↑ / ↓ 表示信号处在高档 / 低档；")
       + "颜色是回测里该档之后的偏向：偏多（绿）/ 偏空（红）/ 无明显倾向（灰）。"
       + "只是短线时机参考，不进综合分；两端档位与基准只差 5～15 个百分点，单次判断接近抛硬币。累计前向成绩见日报全文第 9 节。"));
-    return el("div", { class: "card" }, ...kids);
+    return el("div", { class: "card", "data-nav": "短线" }, ...kids);
   }
 
   // 链上数据受钱包迁移影响（内容来自 migration.py，与日报第 1 节一致）
+  // 周期层总览：每个指标一张小卡，分四组。明细（成本线、往轮 MVRV 等）来自存档日报的 view.cycle；
+  // 旧存档没有这份明细，只列子项；没有存档日报的日子没有原始值，用分数代替。
+  const VALUATION = ["pct_mvrv_z", "pct_nupl", "pct_puell_multiple", "pct_two_year_ma_ratio", "ahr999", "supply_in_profit"];
+  function cycleCard(d, view) {
+    const H = S.hist, cyc = view && view.cycle;
+    const meta = Object.fromEntries(S.idx.components.filter((c) => c.layer === "C" && H.components[c.key]).map((c) => [c.key, c]));
+    const vcs = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : {};
+    // "极低估（分位 <10%）" → ["极低估", "分位 <10%"]
+    const split = (s) => [s.split("（")[0].trim(), [...s.matchAll(/（([^）]*)）/g)].map((m) => m[1]).join(" · ")];
+    const item = (key) => {
+      const c = meta[key];
+      if (!c) return null;
+      const v = H.components[key][d], vc = vcs[key];
+      const tone = vc && vc.tone !== undefined ? vc.tone : toneOf(v);
+      let [zone, rule] = vc && vc.zone ? split(vc.zone) : [tone === null ? "" : TONE_NAMES[tone], ""];
+      if (/^[<≥\d]/.test(rule)) rule = `区间 ${rule}`;
+      const [text, extra] = vc && vc.text !== "—" ? split(vc.text) : ["", ""];
+      // "价格 / 已实现价格 1.00"、"减半后第 980 天" 这类带说明的，把末尾的数拆出来当数值
+      const m = /^(.*[\u4e00-\u9fff])\s*([+-]?[\d.,]+(?:%| 天)?)$/.exec(text), pre = m && !m[1].endsWith("第") ? m[1].replace(/，合计$/, "") : "";
+      return { c, v, tone, zone, value: m ? m[2] : text,
+        note: extra.includes("分位") ? extra.replace("近 4 年", "") : [pre || rule, extra].filter(Boolean).join(" · ") };
+    };
+    const tag = (x) => {
+      if (!x) return null;
+      if (x.c.weight === 0) return el("span", { class: "tag", title: x.c.off || "回测无效，只作参考展示" }, "不计分");
+      if (x.tone === null) return el("span", { class: "zone z0" }, "缺数据");
+      return el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}` },
+        x.tone ? el("span", { class: "zm", "aria-hidden": "true" }, (x.tone > 0 ? "▲" : "▼").repeat(Math.abs(x.tone))) : null,
+        x.value ? `${x.zone} ${sc(x.v).replace(/\.00$/, "")}` : x.zone);
+    };
+    const cell = (label, value, note, { bar = null, x = null, title = null } = {}) => el("div", { class: "ind", title },
+      el("div", { class: "k" }, label), el("div", { class: "v" }, value), note ? el("div", { class: "n" }, note) : null, bar, tag(x));
+    const comp = (key) => { // 没有存下原始值的，用分数代替
+      const x = item(key);
+      return x && cell(x.c.label, x.value || sc(x.v), x.value ? x.note : view && fin(x.v) ? "分数，当日未存数值" : null, { x, title: x.c.rule });
+    };
+    const group = (name, right, cells, hint) => {
+      const cs = cells.filter(Boolean);
+      return cs.length ? [el("div", { class: "ind-head" }, el("h3", {}, name), right ? el("div", { class: "r" }, right) : null),
+        el("div", { class: "inds", style: `--n:${Math.max(5, Math.min(6, cs.length))}` }, cs), hint ? el("p", { class: "hint" }, hint) : null] : [];
+    };
+
+    const count = { 1: 0, 0: 0, "-1": 0 };
+    Object.keys(meta).map(item).forEach((x) => { if (x.tone !== null && x.c.weight !== 0) count[Math.sign(x.tone)] += 1; });
+    const parts = group("估值", view ? "分位为近 4 年" : "该日没有存档日报，数字是各子项的分数（-2～+2）", VALUATION.map((k) => comp(k)));
+
+    const cost = cyc && cyc.cost.length ? [...cyc.cost].sort((a, b) => b.value - a.value) : null;
+    if (cost) {
+      const lo = Math.min(0, ...cost.map((x) => x.dist)), hi = Math.max(0, ...cost.map((x) => x.dist)), w = hi - lo || 1;
+      const at = (v) => ((v - lo) / w) * 100;
+      const cl = item("cost_lines");
+      parts.push(...group(`成本线（现价 ${fmtP(view.close)}）`, cl ? [`${cl.c.label} `, tag(cl)] : null,
+        cost.map((x) => cell(x.label, fmtP(x.value), [`现价${x.dist < 0 ? "低" : "高"} ${pct(Math.abs(x.dist), false, 1)}`, x.stale ? el("span", { class: "nb" }, ` · 截至 ${x.stale}`) : null], {
+          x: x.key === "wma_200" ? item("pct_price_vs_wma_200") : null,
+          bar: el("div", { class: "bar", "aria-hidden": "true" },
+            el("span", { class: "f", style: `left:${at(Math.min(0, x.dist))}%;width:max(2px, ${(Math.abs(x.dist) / w) * 100}%)` }),
+            el("span", { class: "z", style: `left:${at(0)}%` })) })),
+        "小条以竖线为界：向左 = 现价低于这条成本线，向右 = 高于，越长离得越远。"));
+    }
+
+    const m = cyc && cyc.mvrv, n2 = (x) => (fin(x) ? x.toFixed(2) : "—");
+    if (m) {
+      const p = item("mvrv_path"), next = (x) => `${m.ahead} 天后 ${n2(x)}`;
+      parts.push(...group(`MVRV 与往轮同一位置（减半后第 ${m.day} 天）`,
+        [`差距 ${pct(m.gap, true, 1)} · 往轮后续 ${pct(m.move)} · 路径引力 ${pct(m.total)} `, tag(p)],
+        [cell("本轮", n2(m.now), "当前"), cell("往轮均值", n2(m.ref), next(m.ref_next)),
+          ...m.cycles.map((c) => cell(`${c.year} 轮`, n2(c.at), next(c.next)))],
+        `往轮只有 ${m.cycles.length} 轮，均值是参照，不是目标价。`));
+    }
+
+    const o = cyc && cyc.pos, ch = cyc && cyc.chips, hx = item("halving_phase");
+    const rest = [...(cost ? [] : ["cost_lines", "pct_price_vs_wma_200"]), ...(m ? [] : ["mvrv_path"])];
+    parts.push(...group(rest.length === 3 ? "成本线、路径与位置" : "位置与参考", null, [...rest.map(comp),
+      o && hx ? cell(hx.c.label, `${fmtP(o.days_since_halving)} 天`, `${o.halving_cycle} 年减半后第 ${o.months_since_halving} 个月`, { x: hx, title: hx.c.rule }) : comp("halving_phase"),
+      comp("pi_cycle"),
+      o && fin(o.ath) ? cell("距历史高点", pct(o.drawdown_from_ath, true, 1), `${fmtP(o.ath)}，已 ${fmtP(o.days_since_ath)} 天`) : null,
+      comp("pct_mayer_multiple"),
+      ch ? cell("筹码集中度 ±5%", `${ch.now.toFixed(2)}%`, `7 日均 ${ch.avg7.toFixed(2)}%${ch.days < 7 ? "（不足 7 天）" : ""}`) : null]));
+
+    return el("div", { class: "card", "data-nav": "周期层" },
+      el("div", { class: "ind-head" }, el("h2", {}, "周期层 ", el("span", { class: signCls(H.layers.C[d]) }, sc(H.layers.C[d]))),
+        el("div", { class: "r" }, `计分子项：偏多 ${count[1]} · 中性 ${count[0]} · 偏空 ${count[-1]}`)),
+      parts);
+  }
+
   function migrationCard(m) {
-    return el("div", { class: "card" }, el("h2", {}, "⚠ 链上数据受钱包迁移影响"),
+    return el("div", { class: "card", "data-nav": "钱包迁移" }, el("h2", {}, "⚠ 链上数据受钱包迁移影响"),
       el("p", {}, "交易所和大户正把币搬到新地址。币在自己的钱包之间移动，也会把「最后移动价格 / 时间」重置为移动当天，下面这些指标因此失真，迁移期间不要单独拿来判断。"),
       el("ul", { class: "bul" },
         el("li", {}, rich(m.impact)),
@@ -741,7 +826,7 @@
 
     // 一句话结论
     const stInfo = key ? S.idx.states.find((s) => s.key === key) : null;
-    parts.push(el("div", { class: "hero" },
+    parts.push(el("div", { class: "hero", "data-nav": "结论" },
       tile("周期状态", stInfo ? stInfo.name : "数据不足", stInfo ? stInfo.desc : null, { hero: true, swatch: key ? stVar(key) : null }),
       tile("90 天深跌风险", level, ddText ? `90 天内最大跌幅的概率，${ddText}。由周期层和趋势层估计。${ddIv && fin(ddIv.lo) ? `样本少，跌超 20% 的概率 90% 区间 ${pct(ddIv.lo, false)}～${pct(ddIv.hi, false)}。` : ""}` : null,
         { swatch: levelColor || null }),
@@ -750,6 +835,9 @@
       tile("90 天上涨概率（参考）", p90 ? pct(p90.p, false) : "—",
         `90 天后收盘高于当日的可能性，不是涨幅。${p90 ? `历史基准 ${pct(p90.base, false)}；` : ""}${p30 ? `30 天 ${pct(p30.p, false)}（基准 ${pct(p30.base, false)}，只作参考）；` : ""}`
         + `短期倾向 ${view ? view.conclusion : conclusionOf(comp)}（综合分 ${sc(comp)}）`)));
+
+    // 周期层总览
+    if (fin(C)) parts.push(cycleCard(d, view));
 
     // 打分拆解
     if (fin(comp)) parts.push(scoreCard(d, comp, p90));
@@ -764,7 +852,7 @@
     }
     if (p90) bl.push(probTilt(p90) + "概率由综合分经逻辑回归换算，只用该日已知结果的历史（回测第 12 节：2019 年起逐日样本外，90 天明显好于基准，30 天只略好）。");
     if (view) view.notes.forEach((n) => bl.push(n));
-    parts.push(el("div", { class: "card" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
+    parts.push(el("div", { class: "card", "data-nav": "要点" }, el("h2", {}, "要点"), el("ul", { class: "bul" }, bl.map((x) => el("li", {}, rich(x))))));
 
     // 钱包迁移提示：只有迁移期间的存档日报才有
     if (view && view.migration) parts.push(migrationCard(view.migration));
@@ -830,7 +918,7 @@
         kids.push(table(["事件", "已记录（天）", "已到期（天）", "结果", "技能分（实盘）", "技能分（回测，对照）"], rows, { numCols: [1, 2, 4, 5] }));
         kids.push(el("p", { class: "hint" }, "做法同上。对答案：每条预测各自跟它那天的收盘比，之后 90 天里只要有一天收盘比那天低 20%（或 30%）以上，就算「发生」，与回测口径一致。"));
       }
-      parts.push(el("div", { class: "card" }, ...kids));
+      parts.push(el("div", { class: "card", "data-nav": "实盘记录" }, ...kids));
     }
 
     // 事后回看
@@ -846,7 +934,7 @@
         const p = H.price[d + 30];
         extra.push(`30 天后价格 ${fmtP(p)}，${p >= v30.lo1 && p <= v30.hi1 ? "落在 ±1σ 区间内" : p >= v30.lo2 && p <= v30.hi2 ? "落在 ±1σ 之外、±2σ 之内" : "落在 ±2σ 之外"}。`);
       }
-      parts.push(el("div", { class: "card" }, el("h2", {}, "事后回看（当天无法知道，仅用于复盘）"),
+      parts.push(el("div", { class: "card", "data-nav": "回看" }, el("h2", {}, "事后回看（当天无法知道，仅用于复盘）"),
         table(["期限", "价格", "相对当日"], rows, { numCols: [1, 2] }),
         extra.length ? el("p", { class: "hint" }, extra.join(" ")) : null));
     }
@@ -874,7 +962,7 @@
         el("td", { class: "num" }, k === "all" ? "" : x.ep365),
         el("td", { class: "num" }, pct(x.dd_gt30, false)));
     });
-    parts.push(el("div", { class: "card" }, el("h2", {}, "周期状态"),
+    parts.push(el("div", { class: "card", "data-nav": "状态" }, el("h2", {}, "周期状态"),
       el("p", {}, `周期层 `, el("strong", {}, sc(C)), `（≥ ${th.c_cheap} 低估，≤ ${th.c_expensive} 偏贵）× 趋势层 `, el("strong", {}, sc(T)),
         `（≥ ${th.t_up} 向上，≤ ${th.t_down} 向下）。进入某一档后，要回到阈值内 ${th.band} 以上才退出，新状态连续 ${th.confirm_days} 天成立才切换。`,
         since ? `当前状态自 ${dstr(since.since)} 起已持续 ${d - since.since + 1} 天，之前是「${stateName(since.prev)}」。` : ""),
@@ -897,7 +985,7 @@
       const lv = [...kl.resistances, ...kl.supports].filter((c) => c.price >= v30.lo1 && c.price <= v30.hi1).sort((a, b) => a.price - b.price);
       if (lv.length) inside = "30 天 ±1σ 区间内的关键位：" + lv.map((c) => `${fmtP(c.price)}（${c.sources[0]}）`).join("、");
     }
-    parts.push(el("div", { class: "grid2" },
+    parts.push(el("div", { class: "grid2", "data-nav": "回撤与波动" },
       el("div", { class: "card" }, el("h2", {}, "未来 90 天最大回撤"),
         ddText ? el("p", {}, `周期层 + 趋势层 → 逻辑回归（只用所选日期已知结果的历史）：${ddText}。`
           + `深跌风险按跌超 20% 的概率分档：≥ ${pct(S.idx.drawdown.levels[0][0], false)} 高，≥ ${pct(S.idx.drawdown.levels[1][0], false)} 中，其余低。`
@@ -935,13 +1023,14 @@
           el("td", { class: `num ${signCls(v)}` }, fin(v) ? sc(v) : "缺数据"),
           el("td", { class: "num" }, c.weight === 0 ? el("span", { class: "tag", title: c.off || "回测无效，只作参考展示" }, "不计分") : c.weight));
       });
-      const bullets = view && view.bullets && view.bullets[l.key];
-      return el("div", { class: "card" }, el("h2", {}, `${l.name}（${sc(H.layers[l.key][d])}）`),
+      // 周期层的文字明细已在顶部总览里，不重复
+      const bullets = view && view.bullets && !(l.key === "C" && view.cycle) && view.bullets[l.key];
+      return el("div", { class: "card", "data-nav": l.key === "C" ? "周期层明细" : l.name }, el("h2", {}, `${l.name}（${sc(H.layers[l.key][d])}）`),
         el("p", { class: "hint", style: "margin:0 0 8px" }, `计分子项：偏多 ${count[1]} · 中性 ${count[0]} · 偏空 ${count[-1]}`),
         bullets && bullets.length ? el("ul", { class: "bul" }, bullets.map((b) => el("li", {}, rich(b)))) : null,
         table(["子项", "当前值", "所处区间", "分数", "权重"], rows, { numCols: [3, 4] }));
     });
-    parts.push(el("div", { class: "card" }, el("h2", {}, "各层得分"),
+    parts.push(el("div", { class: "card", "data-nav": "各层得分" }, el("h2", {}, "各层得分"),
       table(["层", "得分", "权重"], layerRows, { numCols: [1, 2] }),
       view && view.track_record.length ? el("ul", { class: "bul", style: "margin-top:10px" }, view.track_record.map((x) => el("li", {}, rich(x.replace(/^- /, ""))))) : null,
       el("p", { class: "hint" }, `颜色只表示该子项自身的偏向（绿 = 偏多 / 低估，红 = 偏空 / 高估，逆向指标已换算好方向），不是买卖建议；鼠标停在子项名上可看完整区间规则。非日报日期只显示按分数的通用档位。权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
@@ -955,11 +1044,11 @@
       ].map(([n, c]) => el("tr", {}, el("td", {}, n), el("td", { class: "num" }, fmtP(c.price)),
         el("td", { class: `num ${signCls(c.distance_pct)}` }, `${c.distance_pct > 0 ? "+" : ""}${c.distance_pct.toFixed(1)}%`),
         el("td", { class: "num" }, c.score), el("td", {}, c.sources.slice(0, 4).join("、"))));
-      parts.push(el("div", { class: "grid2" },
+      parts.push(el("div", { class: "grid2", "data-nav": "关键位" },
         el("div", { class: "card levels" }, el("h2", {}, "关键位"), table(["", "价位", "距现价", "分数", "来源"], lvRows, { numCols: [1, 2, 3] })),
         el("div", { class: "card" }, el("h2", {}, "情景"), el("ul", { class: "bul" }, view.scenarios.map((x) => el("li", {}, rich(x)))),
           view.stale.length ? el("p", { class: "hint" }, "数据滞后（已沿用最近值）：" + view.stale.map((s) => `${s.name}（${s.date.slice(5)}）`).join("、")) : null)));
-      parts.push(el("div", { class: "card" }, el("details", {}, el("summary", {}, "日报全文"), renderMd(rep.markdown),
+      parts.push(el("div", { class: "card", "data-nav": "日报全文" }, el("details", {}, el("summary", {}, "日报全文"), renderMd(rep.markdown),
         el("details", { style: "margin-top:12px" }, el("summary", {}, "Markdown 源码"), el("pre", { class: "md" }, rep.markdown)))));
     }
 
@@ -967,6 +1056,66 @@
     app.replaceChildren(...parts);
     annotateTerms(app);
     drawChart();
+    buildNav();
+  }
+
+  // ---------- 章节导航 ----------
+  // 各章节在渲染时用 data-nav 标名字，这里按页面顺序生成按钮。网址的 # 已用来存日期，所以用滚动而不是锚点。
+  // 点击后锁定高亮，直到用户自己滚动：并排的卡片在同一高度，光看滚动位置分不出点的是哪一个。
+  const NAV = { secs: [], lock: null, cur: null };
+  const navLine = () => { // 吸顶的日期栏和导航栏占掉的高度
+    const toc = $("#toc");
+    return (parseFloat(getComputedStyle(toc).top) || 0) + toc.offsetHeight;
+  };
+  function buildNav() {
+    const toc = $("#toc"), left = toc.scrollLeft;
+    NAV.secs = [...$("#app").querySelectorAll("[data-nav]")];
+    NAV.lock = NAV.cur = null;
+    toc.replaceChildren(...NAV.secs.map((s) => el("button", { type: "button", onclick: () => jump(s) }, s.dataset.nav)));
+    toc.hidden = !NAV.secs.length;
+    toc.scrollLeft = left;
+    markNav();
+  }
+  function jump(s) {
+    const det = s.querySelector(":scope > details");
+    if (det) det.open = true;
+    NAV.lock = s;
+    markNav();
+    window.scrollTo(0, Math.max(0, s.getBoundingClientRect().top + window.scrollY - navLine() - 10));
+    s.setAttribute("tabindex", "-1");
+    s.focus({ preventScroll: true });
+  }
+  function markNav() {
+    if (!NAV.secs.length) return;
+    let cur = NAV.lock;
+    if (!cur) {
+      const line = navLine() + 40, doc = document.documentElement;
+      let best = -Infinity;
+      cur = NAV.secs[0];
+      for (const s of NAV.secs) {
+        const t = s.getBoundingClientRect().top;
+        if (t <= line && t > best + 1) { best = t; cur = s; }
+      }
+      if (window.scrollY > 0 && window.scrollY + window.innerHeight >= doc.scrollHeight - 2) cur = NAV.secs[NAV.secs.length - 1];
+    }
+    if (cur === NAV.cur) return;
+    NAV.cur = cur;
+    const toc = $("#toc");
+    [...toc.children].forEach((b, i) => {
+      if (NAV.secs[i] !== cur) { b.removeAttribute("aria-current"); return; }
+      b.setAttribute("aria-current", "true");
+      // 只横向滚动导航栏本身，不带动页面
+      const l = b.offsetLeft - toc.offsetLeft;
+      if (l < toc.scrollLeft + 24) toc.scrollLeft = l - 24;
+      else if (l + b.offsetWidth > toc.scrollLeft + toc.clientWidth - 24) toc.scrollLeft = l + b.offsetWidth - toc.clientWidth + 24;
+    });
+  }
+  function bindNav() {
+    window.addEventListener("scroll", markNav, { passive: true });
+    const unlock = (e) => { if (!(e.target.closest && e.target.closest("#toc"))) NAV.lock = null; };
+    ["wheel", "touchmove", "pointerdown", "keydown"].forEach((t) => window.addEventListener(t, unlock, { passive: true }));
+    const top = document.querySelector(".top"), root = document.querySelector(".viz-root");
+    new ResizeObserver(() => { root.style.setProperty("--top-h", `${top.offsetHeight}px`); markNav(); }).observe(top);
   }
   const stName = stateName;
 
@@ -985,7 +1134,7 @@
     const legend = el("div", { class: "legend", role: "group", "aria-label": "显示或隐藏周期状态" },
       S.idx.states.map((s) => el("button", { type: "button", "aria-pressed": String(!S.hiddenStates.has(s.key)), onclick: (e) => toggleState(s.key, e.currentTarget) },
         el("span", { class: "swatch", style: `--c:${stVar(s.key)}` }), s.name)));
-    return el("div", { class: "card" },
+    return el("div", { class: "card", "data-nav": "走势图" },
       el("div", { class: "chart-head" }, el("h2", { style: "margin:0" }, "价格、周期状态与两层得分"), seg),
       legend,
       el("div", { class: "chart-wrap" }, sv("svg", { id: "chart", role: "img", "aria-label": "BTC 价格（对数坐标）、每日周期状态、周期层与趋势层得分" })),
@@ -1198,6 +1347,7 @@
       const h = location.hash.slice(1);
       if (/^\d{4}-\d{2}-\d{2}$/.test(h) && didx(h) !== S.sel) select(didx(h));
     });
+    bindNav();
     let rt;
     window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(drawChart, 120); });
     // 回到页面时检查是否有新数据
