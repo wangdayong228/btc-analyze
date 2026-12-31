@@ -1,5 +1,6 @@
 /* BTC 周期日报网页。
- * 数据：/data/index.json（元数据）、/data/history.json（逐日序列）、/data/reports/<日期>.json（存档日报）。
+ * 数据：/data/index.json（元数据）、/data/history.json（逐日序列）、/data/reports/<日期>.json（存档日报）、
+ * /data/detail.json（子项逐日原始值，点开子项详情或查看没有存档日报的日子时才加载）。
  * 任意日期的周期状态、回撤风险、波动区间、方向概率都按 scoring/regime.py、scoring/prob.py 的规则在浏览器里重算，
  * 且只用所选日期之前已经走完的行情（与 Python 版在最新日期上结果一致）。
  * 所有来自数据的文字都用 textContent 写入。
@@ -260,7 +261,7 @@
     const re = termRegex();
     if (!re) return;
     const SKIP = "button,select,option,input,textarea,svg,summary,.term,.term-pop";
-    for (const scope of root.querySelectorAll(".card, .tile, .banner")) {
+    for (const scope of root.querySelectorAll(".card, .tile, .banner, .detail-body")) {
       if (scope.parentElement && scope.parentElement.closest(".card, .tile")) continue; // 只处理最外层
       const seen = new Set(), texts = [];
       const walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
@@ -347,6 +348,216 @@
     });
     window.addEventListener("scroll", hideTerm, { passive: true, capture: true });
     window.addEventListener("resize", hideTerm);
+  }
+
+  // ---------- 子项详情 ----------
+  // 点「强烈偏多」等标签弹出：怎么判定、为什么、对总分的影响、回测可信度。说明和回测结论来自 index.json 的 explain
+  //（scoring/explain.py），逐日原始值来自 detail.json。有存档日报的日子以存档的值为准，其余按 detail.json 重算。
+  const DET = { el: null, back: null, for: null };
+  const layerName = (k) => (S.idx.layers.find((l) => l.key === k) || {}).name || k;
+  // 与 indicators/meta.py 的 fmt 一致
+  function fmtRaw(kind, v) {
+    if (!fin(v)) return "—";
+    if (kind === "price") return `$${fmtP(v)}`;
+    if (kind === "pct") return `${v.toFixed(2)}%`;
+    if (kind === "frac") return `${(v * 100).toFixed(2)}%`;
+    if (kind === "frac4") return `${(v * 100).toFixed(4)}%`;
+    if (kind === "int") return v.toFixed(0);
+    return v.toFixed(3);
+  }
+  const dv = (group, key, d) => { const a = S.detail && S.detail[group][key], v = a && a[d - S.detail.off]; return fin(v) ? v : null; };
+  function zoneIndex(x, score, raw) { // 以分数为准；同一分数对应多个区间时（减半周期位置）再看原始值
+    const hit = x.zones.map((z, i) => (z.score === score ? i : -1)).filter((i) => i >= 0);
+    if (hit.length < 2) return hit.length ? hit[0] : -1;
+    const i = x.edges.filter((e) => raw * x.scale >= e).length;
+    return hit.includes(i) ? i : hit[0];
+  }
+  // 没有存档日报的日子：按重算的原始值拼出与日报相同的「当前值」和「所处区间」（与 report._raw_text、components.zone_text 一致）
+  function recomputed(key, d) {
+    const x = S.idx.explain && S.idx.explain.components[key], score = S.hist.components[key] && S.hist.components[key][d];
+    if (!x || !S.detail || !fin(score)) return null;
+    const v = dv("raw", key, d), tone = toneOf(score), st = S.detail.struct[key], e1 = (l) => pct(Math.expm1(l), true, 1);
+    let text = "—";
+    if (st) { const i = st.i[d - S.detail.off]; text = i == null ? "—" : st.words[i]; }
+    else if (!fin(v)) text = "—";
+    else if (key.startsWith("pct_")) text = `${fmtRaw(S.idx.explain.formats[key], v)}（近 4 年分位 ${pct(dv("aux", key, d), false)}）`;
+    else if (key === "cost_lines") text = `价格 / 已实现价格 ${v.toFixed(2)}`;
+    else if (key === "halving_phase") text = `减半后第 ${v.toFixed(0)} 天`;
+    else if (key === "mvrv_overlay") text = `当前 / 以往各轮同月 ${v.toFixed(2)}`;
+    else if (key === "mvrv_path") text = `同位置差距 ${e1(dv("raw", "mvrv_path_gap", d))}，往轮后续 ${pct(Math.expm1(dv("raw", "mvrv_path_move", d)))}，合计 ${pct(Math.expm1(v))}`;
+    else if (key === "ma200") text = `价格 / 200 日均线 ${v.toFixed(2)}`;
+    else if (key === "bull_band") text = { 1: "带上方", 0: "带内", "-1": "带下方" }[v] || "—";
+    else text = fmtRaw(S.idx.explain.formats[key], v);
+    const z = x.zones && x.zones[zoneIndex(x, score, v)];
+    return { text, tone, score, zone: z ? `${z.name}（${z.range}）` : (x.names && x.names[score]) || TONE_NAMES[tone] };
+  }
+  const recomputedAll = (d) => Object.fromEntries(S.idx.components.map((c) => [c.key, recomputed(c.key, d)]).filter(([, v]) => v));
+  // 能点开详情的标签；旧的网页数据里没有 explain 时退回普通标签
+  const whyTag = (key, attrs, ...kids) => (S.idx.explain && S.idx.explain.components[key]
+    ? el("button", { ...attrs, type: "button", class: `${attrs.class} why`, "data-comp": key, "aria-haspopup": "dialog", title: attrs.title || "点击查看判定依据" }, ...kids)
+    : el("span", attrs, ...kids));
+  const zoneMark = (t) => (t ? el("span", { class: "zm", "aria-hidden": "true" }, (t > 0 ? "▲" : "▼").repeat(Math.abs(t))) : null);
+  const zoneCls = (t) => `zone z${t < 0 ? "n" : ""}${Math.abs(t)}`;
+
+  // 按条件打分的子项：把每个条件代入当天的数。[文字, true / false / null（缺数据）]
+  function checks(key, d) {
+    const a = (k) => dv("aux", k, d), p = a("price"), ok = (x, f) => (fin(p) && fin(x) ? f(x) : null), P = (x) => (fin(x) ? `$${fmtP(x)}` : "缺数据");
+    if (key === "cost_lines") {
+      const rp = a("realized_price");
+      return [["cvdd", "CVDD"], ["balanced_price", "Balanced 价格"]].map(([k, name]) => { const v = a(k), t = fin(v) ? v * 1.1 : null; return [`价格 ≤ ${name} × 1.1（${P(t)}）`, ok(t, (x) => p <= x)]; })
+        .concat([[`价格 < 已实现价格（${P(rp)}）`, ok(rp, (x) => p < x)], [`价格 > 已实现价格 × 3（${P(fin(rp) ? rp * 3 : null)}）`, ok(rp, (x) => p > x * 3)]]);
+    }
+    if (key === "ma200") {
+      const m = a("ma_200d"), m0 = a("ma_200d_prev");
+      return [[`价格 > 200 日均线（${P(m)}）`, ok(m, (x) => p > x)], [`均线高于 20 天前（${P(m0)}）`, fin(m) && fin(m0) ? m > m0 : null]];
+    }
+    if (key === "bull_band") {
+      const x = a("sma_20w"), y = a("ema_21w"), lo = fin(x) && fin(y) ? Math.min(x, y) : null, hi = fin(x) && fin(y) ? Math.max(x, y) : null;
+      return [[`价格 > 支撑带上沿（${P(hi)}）`, ok(hi, (v) => p > v)], [`价格 < 支撑带下沿（${P(lo)}）`, ok(lo, (v) => p < v)]];
+    }
+    return null;
+  }
+  function pathSteps(d, score) {
+    const now = dv("aux", "mvrv", d), ref = dv("aux", "path_ref", d), next = dv("aux", "path_ref_next", d), rms = dv("aux", "path_rms", d), tot = dv("raw", "mvrv_path", d);
+    if (![now, ref, next, rms, tot].every(fin)) return [];
+    const r = tot / rms, g = (l) => pct(Math.expm1(l), true, 1), n2 = (x) => x.toFixed(2), n3 = (x) => `${x > 0 ? "+" : ""}${x.toFixed(3)}`;
+    return [`同位置差距：本轮 MVRV ${n2(now)}，往轮同一天均值 ${n2(ref)}，靠拢需要 ${g(Math.log(ref / now))}`,
+      `往轮后续：再过 ${S.idx.explain.ahead} 天往轮均值到 ${n2(next)}，又走了 ${g(Math.log(next / ref))}`,
+      `两段合计 ${g(tot)}，取对数是 ${n3(tot)}；近 4 年的常见幅度（均方根）是 ${rms.toFixed(3)}`,
+      `${n3(tot)} ÷ ${rms.toFixed(3)} = ${sc(r)}${Math.abs(r) > 1 ? "，超出 ±1 的部分不算" : ""}，再 × 2，得 ${sc(score)} 分`];
+  }
+
+  function detailBody(key, d) {
+    const E = S.idx.explain, x = E.components[key], c = S.idx.components.find((k) => k.key === key), H = S.hist;
+    const re = recomputed(key, d), vc = S.archived && S.archived[key], hv = H.components[key] && H.components[key][d];
+    const cur = { ...(re || {}), ...Object.fromEntries(Object.entries(vc || {}).filter(([, v]) => v != null)) };
+    const score = fin(cur.score) ? cur.score : fin(hv) ? hv : null, tone = cur.tone !== undefined ? cur.tone : toneOf(score);
+    const sec = (title, ...kids) => el("section", {}, el("h4", {}, title), ...kids.flat());
+    const out = [];
+
+    // 怎么判定的
+    const how = [];
+    if (tone === null) how.push(el("p", {}, "当天没有这个数据，所以不打分，也不参与计算。"));
+    else {
+      const am = vc && /分位 (\d+)%/.exec(vc.text || ""); // 存档里写了分位就用存档的
+      const pc = !key.startsWith("pct_") ? null : am ? am[1] / 100 : dv("aux", key, d);
+      how.push(el("p", {}, "当天：", el("strong", {}, cur.text && cur.text !== "—" ? cur.text : cur.zone || TONE_NAMES[tone]),
+        fin(pc) ? `，比近 4 年里${pc < 0.01 || pc > 0.99 ? "几乎所有" : `约 ${pct(pc <= 0.5 ? 1 - pc : pc, false)} 的`}日子都${pc <= 0.5 ? "低" : "高"}` : null));
+      const ck = checks(key, d);
+      if (ck) how.push(el("p", { class: "muted" }, `当天价格 $${fmtP(dv("aux", "price", d))}`),
+        el("ul", { class: "ck" }, ck.map(([t, ok]) => el("li", {}, el("span", { class: "m", "aria-label": ok === null ? "缺数据" : ok ? "满足" : "不满足" }, ok === null ? "—" : ok ? "✓" : "✗"), t))));
+      if (key === "mvrv_path") how.push(el("ol", {}, pathSteps(d, score).map((t) => el("li", {}, t))));
+    }
+    const row = (on, a, b, s) => el("tr", { class: on ? "current" : "", "aria-current": on ? "true" : null }, el("td", {}, a, on ? el("span", { class: "here" }, "当天") : null), b === null ? null : el("td", {}, b), el("td", { class: "num" }, s));
+    if (x.zones) {
+      // 存档日报按当时的区间文字定位，其余按分数定位
+      let at = vc && vc.zone ? x.zones.findIndex((z) => vc.zone === `${z.name}（${z.range}）`) : -1;
+      if (at < 0 && score !== null) at = zoneIndex(x, score, dv("raw", key, d));
+      how.push(el("table", { class: "rules" }, el("tbody", {}, x.zones.map((z, i) => row(i === at, z.range, z.name, z.score ? sc(z.score).replace(/\.00$/, "") : "0")))));
+    } else if (x.rules) {
+      const half = key.startsWith("dow_") && Math.abs(score) === 1;
+      how.push(el("table", { class: "rules" }, el("tbody", {}, x.rules.map(([t, s]) => row(score !== null && (half ? s === "分数减半" || Number(s) === 2 * score : Number(s) === score), t, null, s)))));
+    }
+    if (vc && fin(vc.score) && fin(hv) && Math.abs(hv - vc.score) > 0.011) how.push(el("p", { class: "warn" }, `这里是当天日报存档的结果。之后数据或算法有变化，现在重算是 ${sc(hv)}，页面上的层得分用的是重算值。`));
+    out.push(sec("怎么判定的", how));
+
+    // 为什么
+    const zi = x.zones && score !== null ? zoneIndex(x, score, dv("raw", key, d)) : -1;
+    const why = tone === null ? null : x.why[`z${zi}`] || x.why[String(tone)] || x.why[tone > 0 ? "up" : tone < 0 ? "down" : "flat"];
+    const mg = E.migration, date = dstr(d);
+    out.push(sec(tone === null ? "这是什么" : tone > 0 ? "为什么算偏多" : tone < 0 ? "为什么算偏空" : "为什么算中性", el("p", { class: "muted" }, x.what), why ? el("p", {}, why) : null,
+      x.note ? el("p", { class: "muted" }, `注意：${x.note}`) : null,
+      mg.keys.includes(key) && date >= mg.start && date <= mg.end ? el("p", { class: "warn" }, "⚠ 当天处在交易所钱包迁移期间，这个指标会失真，不要单独拿来判断。") : null));
+
+    // 对总分的影响
+    const L = S.idx.layers.find((l) => l.key === c.layer), peers = S.idx.components.filter((k) => k.layer === c.layer && k.weight > 0 && H.components[k.key] && fin(H.components[k.key][d]));
+    let inf;
+    if (c.weight === 0) inf = c.off ? `不计分（${c.off}），不影响任何分数。` : "不计分：回测显示它对之后 90 天的涨跌没有帮助，只作参考，不影响任何分数。";
+    else if (!fin(hv)) inf = score === null ? "当天没有数据，不影响分数。" : "历史重算不包含 4 小时级别，所以它没有计入本页的层得分。";
+    else {
+      const share = c.weight / peers.reduce((a, k) => a + k.weight, 0), ls = H.layers[c.layer][d], all = contributions(d), me = all.find((l) => l.key === c.layer);
+      const lw = me && ls ? me.contrib / ls : L.weight;
+      inf = [`${L.name}当天有 ${peers.length} 个计分子项，本项占 ${pct(share, false)}，贡献 `, el("strong", {}, sc(share * hv)), `（${L.name}合计 ${sc(ls)}）。${L.name}占综合分 ${pct(lw, false)}，折合 `, el("strong", {}, sc(share * hv * lw)), `（综合分 ${sc(H.layers.composite[d])}）。`];
+    }
+    out.push(sec("对总分的影响", el("p", {}, inf)));
+
+    // 可信度
+    const ev = x.ev, meta = E.evidence, tr = [];
+    if (!ev || !fin(ev.ic)) tr.push(el("p", {}, ev && ev.days ? `只有 ${ev.days} 天数据，不足 ${Math.round(meta.min_days / 365)} 年，还没法检验。` : "没有历史数据，还没法检验。"));
+    else {
+      const [name, txt] = ev.verdict === "有效" ? ["有效", "分数越高，之后越容易涨，不同时期大体一致，是这些子项里证据较强的一类。"]
+        : ev.verdict === "反向" ? ["反向", "分数越高，之后反而越容易跌。"]
+          : ev.verdict.startsWith("弱") ? ["较弱", "不同时期方向一致，但还不能排除巧合。"] : ["不显著", "分不清是规律还是巧合，单独看参考价值有限。"];
+      tr.push(el("p", {}, el("strong", {}, `${name}：`), txt));
+      const ex = tone > 0 ? ev.bull : tone < 0 ? ev.bear : null;
+      if (fin(ex)) tr.push(el("p", {}, `历史上它给出${tone > 0 ? "偏多" : "偏空"}的日子，之后 ${meta.h} 天的平均收益比全部日子${ex >= 0 ? "高" : "低"} ${pct(Math.abs(ex), false, 1)}（对数收益）${ex * tone < 0 ? "，与它的方向相反" : ""}。`));
+      tr.push(el("p", { class: "muted" }, `${meta.h} 天 IC ${sc(ev.ic)}，90% 区间 ${sc(ev.lo)}～${sc(ev.hi)}；回测 ${ev.since} 至 ${meta.end}。`));
+    }
+    out.push(sec("回测可信度", tr));
+
+    const title = el("div", { class: "dh" }, el("h3", { id: "detail-title" }, c.label),
+      tone === null ? null : el("span", { class: zoneCls(tone) }, zoneMark(tone), `${TONE_NAMES[tone]} ${sc(score).replace(/\.00$/, "")}`),
+      el("span", { class: "muted" }, `${layerName(c.layer)} · ${date}`), el("button", { type: "button", class: "x", "aria-label": "关闭", onclick: () => hideDetail(true) }, "×"));
+    return [title, el("div", { class: "detail-body" }, out)];
+  }
+
+  async function showDetail(btn) {
+    hideTerm();
+    if (!DET.el) {
+      DET.el = el("div", { class: "detail-pop", role: "dialog", "aria-labelledby": "detail-title", tabindex: "-1", hidden: true });
+      DET.back = el("div", { class: "detail-back", hidden: true });
+      document.querySelector(".viz-root").append(DET.back, DET.el);
+    }
+    if (DET.for) DET.for.removeAttribute("aria-expanded");
+    DET.for = btn;
+    btn.setAttribute("aria-expanded", "true");
+    const d = S.sel;
+    if (!S.detail) {
+      DET.el.replaceChildren(el("p", { class: "muted" }, "加载中…"));
+      placeDetail();
+      await loadDetail();
+      if (DET.for !== btn || S.sel !== d) return; // 等待时已关闭或换了日期
+    }
+    DET.el.replaceChildren(...detailBody(btn.dataset.comp, d));
+    if (!S.detail) DET.el.append(el("p", { class: "warn" }, "没有读到逐日明细，当天的数值可能不全。请运行 python -m btc_analyze export 后刷新页面。"));
+    annotateTerms(DET.el);
+    placeDetail();
+    DET.el.scrollTop = 0;
+    DET.el.focus({ preventScroll: true });
+  }
+  // 贴着标签放，随页面一起滚动：下方放得下就放下方，否则放上方，都不够就在可见区域里尽量靠近。窄屏由 CSS 改成底部弹出
+  function placeDetail() {
+    const pop = DET.el, btn = DET.for;
+    if (!btn) return;
+    pop.hidden = DET.back.hidden = false;
+    pop.style.left = pop.style.top = "";
+    if (getComputedStyle(pop).position === "fixed") return;
+    const m = 8, vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight, top0 = navLine() + m;
+    pop.style.maxHeight = `${Math.max(240, vh - top0 - m)}px`;
+    const r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    const y = r.bottom + 6 + h <= vh - m ? r.bottom + 6 : r.top - 6 - h >= top0 ? r.top - 6 - h : Math.max(top0, vh - m - h);
+    // 上下都放不下时会盖住标签，改放到标签的左侧或右侧
+    let x = Math.min(Math.max(m, r.left), vw - w - m);
+    if (y < r.bottom && y + h > r.top) x = r.right + m + w <= vw - m ? r.right + m : r.left - m - w >= m ? r.left - m - w : x;
+    pop.style.left = `${x + window.scrollX}px`;
+    pop.style.top = `${y + window.scrollY}px`;
+  }
+  function hideDetail(refocus = false) {
+    if (!DET.for) return;
+    const btn = DET.for;
+    DET.el.hidden = DET.back.hidden = true;
+    btn.removeAttribute("aria-expanded");
+    DET.for = null;
+    if (refocus && btn.isConnected) btn.focus({ preventScroll: true });
+  }
+  function bindDetail() { // 要在 bindTerms 之前绑定：Esc 先关术语气泡，再关详情
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest && e.target.closest(".why");
+      if (b) { if (DET.for === b) hideDetail(); else showDetail(b); }
+      else if (DET.for && !DET.el.contains(e.target) && !(POP.el && POP.el.contains(e.target))) hideDetail();
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !(POP.el && !POP.el.hidden)) hideDetail(true); });
+    window.addEventListener("resize", () => { if (DET.for) placeDetail(); });
   }
 
   // ---------- 预计算 ----------
@@ -560,7 +771,18 @@
     if (!S.reports.has(date)) S.reports.set(date, getJSON(`/data/reports/${date}.json`).catch(() => null));
     return S.reports.get(date);
   }
+  function loadDetail() {
+    if (!S.detailLoad) {
+      const hist = S.hist;
+      S.detailLoad = getJSON("/data/detail.json").then((x) => {
+        if (S.hist !== hist || x.end !== hist.end) throw new Error("数据已更新");
+        S.detail = { ...x, off: didx(x.start) };
+      }).catch(() => { if (S.hist === hist) S.detailLoad = null; }); // 失败后下次再试
+    }
+    return S.detailLoad;
+  }
   async function load() {
+    S.detail = S.detailLoad = null;
     S.idx = await getJSON("/data/index.json");
     S.hist = await getJSON("/data/history.json");
     S.reports.clear();
@@ -697,7 +919,7 @@
   function cycleCard(d, view) {
     const H = S.hist, cyc = view && view.cycle;
     const meta = Object.fromEntries(S.idx.components.filter((c) => c.layer === "C" && H.components[c.key]).map((c) => [c.key, c]));
-    const vcs = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : {};
+    const vcs = S.comps;
     // "极低估（分位 <10%）" → ["极低估", "分位 <10%"]
     const split = (s) => [s.split("（")[0].trim(), [...s.matchAll(/（([^）]*)）/g)].map((m) => m[1]).join(" · ")];
     const item = (key) => {
@@ -715,10 +937,9 @@
     };
     const tag = (x) => {
       if (!x) return null;
-      if (x.c.weight === 0) return el("span", { class: "tag", title: x.c.off || "回测无效，只作参考展示" }, "不计分");
+      if (x.c.weight === 0) return whyTag(x.c.key, { class: "tag", title: x.c.off || "回测无效，只作参考展示" }, "不计分");
       if (x.tone === null) return el("span", { class: "zone z0" }, "缺数据");
-      return el("span", { class: `zone z${x.tone < 0 ? "n" : ""}${Math.abs(x.tone)}` },
-        x.tone ? el("span", { class: "zm", "aria-hidden": "true" }, (x.tone > 0 ? "▲" : "▼").repeat(Math.abs(x.tone))) : null,
+      return whyTag(x.c.key, { class: zoneCls(x.tone) }, zoneMark(x.tone),
         x.value ? `${x.zone} ${sc(x.v).replace(/\.00$/, "")}` : x.zone);
     };
     const cell = (label, value, note, { bar = null, x = null, title = null } = {}) => el("div", { class: "ind", title },
@@ -735,7 +956,7 @@
 
     const count = { 1: 0, 0: 0, "-1": 0 };
     Object.keys(meta).map(item).forEach((x) => { if (x.tone !== null && x.c.weight !== 0) count[Math.sign(x.tone)] += 1; });
-    const parts = group("估值", view ? "分位为近 4 年" : "该日没有存档日报，数字是各子项的分数（-2～+2）", VALUATION.map((k) => comp(k)));
+    const parts = group("估值", view || S.detail ? "分位为近 4 年" : "该日没有存档日报，数字是各子项的分数（-2～+2）", VALUATION.map((k) => comp(k)));
 
     const cost = cyc && cyc.cost.length ? [...cyc.cost].sort((a, b) => b.value - a.value) : null;
     if (cost) {
@@ -772,7 +993,7 @@
 
     return el("div", { class: "card", "data-nav": "周期层" },
       el("div", { class: "ind-head" }, el("h2", {}, "周期层 ", el("span", { class: signCls(H.layers.C[d]) }, sc(H.layers.C[d]))),
-        el("div", { class: "r" }, `计分子项：偏多 ${count[1]} · 中性 ${count[0]} · 偏空 ${count[-1]}`)),
+        el("div", { class: "r" }, `计分子项：偏多 ${count[1]} · 中性 ${count[0]} · 偏空 ${count[-1]}${S.idx.explain ? " · 点标签看判定依据" : ""}`)),
       parts);
   }
 
@@ -795,6 +1016,11 @@
     const rep = await loadReport(date);
     if (S.sel !== d) return; // 已切换到别的日期
     const view = rep && rep.view;
+    if (!view && S.idx.explain) await loadDetail(); // 没有存档日报：子项原始值从逐日明细取
+    if (S.sel !== d) return;
+    // 当天各子项的当前值和区间：有存档用存档，否则用重算的
+    S.archived = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : null;
+    S.comps = S.archived || recomputedAll(d);
     const C = H.layers.C[d], T = H.layers.T[d], comp = H.layers.composite[d];
     const key = S.state[d];
     const close = rep && fin(rep.close) ? rep.close : H.price[d];
@@ -821,7 +1047,7 @@
     parts.push(el("div", { class: "banner" },
       el("strong", {}, `${date}（UTC 收盘）`), `　收盘 ${fmtP(close)}　`,
       rep ? `存档日报，生成于 ${rep.generated_at}` :
-        "该日没有存档日报：周期状态、分数、风险和波动按当时数据重算；关键位、情景和子项原始值只有存档日报才有。",
+        `该日没有存档日报：周期状态、分数、风险、波动${S.detail ? "和子项数值" : ""}按当时可得的数据重算；关键位${S.detail ? "和情景" : "、情景和子项原始值"}只有存档日报才有。`,
       el("div", { class: "reading" }, READING)));
 
     // 一句话结论
@@ -1005,7 +1231,7 @@
       el("td", {}, `${l.name} ${l.key}`), el("td", { class: `num ${signCls(H.layers[l.key][d])}` }, sc(H.layers[l.key][d])),
       el("td", { class: "num" }, pct(l.weight, false))));
     layerRows.push(el("tr", { class: "current" }, el("td", {}, "综合分"), el("td", { class: "num" }, sc(comp)), el("td", { class: "num" }, conclusionOf(comp))));
-    const compByKey = view ? Object.fromEntries(view.components.map((c) => [c.key, c])) : {};
+    const compByKey = S.comps;
     const layerCards = S.idx.layers.map((l) => {
       const count = { 1: 0, 0: 0, "-1": 0 };
       const rows = S.idx.components.filter((c) => c.layer === l.key && H.components[c.key]).map((c) => {
@@ -1013,9 +1239,7 @@
         const t = vc && vc.tone !== undefined ? vc.tone : toneOf(v);
         if (t !== null && c.weight !== 0) count[Math.sign(t)] += 1;
         const zone = t === null ? el("span", { class: "muted" }, "—")
-          : el("span", { class: `zone z${t < 0 ? "n" : ""}${Math.abs(t)}` },
-            t ? el("span", { class: "zm", "aria-hidden": "true" }, (t > 0 ? "▲" : "▼").repeat(Math.abs(t))) : null,
-            vc && vc.zone ? vc.zone : TONE_NAMES[t]);
+          : whyTag(c.key, { class: zoneCls(t) }, zoneMark(t), vc && vc.zone ? vc.zone : TONE_NAMES[t]);
         return el("tr", { class: c.weight === 0 ? "off" : "" },
           el("td", { title: c.rule }, c.label),
           el("td", {}, vc ? vc.text : el("span", { class: "muted" }, "—")),
@@ -1033,7 +1257,7 @@
     parts.push(el("div", { class: "card", "data-nav": "各层得分" }, el("h2", {}, "各层得分"),
       table(["层", "得分", "权重"], layerRows, { numCols: [1, 2] }),
       view && view.track_record.length ? el("ul", { class: "bul", style: "margin-top:10px" }, view.track_record.map((x) => el("li", {}, rich(x.replace(/^- /, ""))))) : null,
-      el("p", { class: "hint" }, `颜色只表示该子项自身的偏向（绿 = 偏多 / 低估，红 = 偏空 / 高估，逆向指标已换算好方向），不是买卖建议；鼠标停在子项名上可看完整区间规则。非日报日期只显示按分数的通用档位。权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
+      el("p", { class: "hint" }, `颜色只表示该子项自身的偏向（绿 = 偏多 / 低估，红 = 偏空 / 高估，逆向指标已换算好方向），不是买卖建议；点「所处区间」里的标签可看判定依据和回测可信度。权重版本 ${S.idx.weights_version}。综合分与未来涨跌的相关性：7 天约 0.05（无效），90 天约 0.4，365 天约 0.6——它本质上是周期定位，不是短线信号。`)));
     parts.push(el("div", { class: "grid2" }, layerCards));
 
     // 关键位与情景（仅存档日报）
@@ -1053,6 +1277,7 @@
     }
 
     hideTerm();
+    hideDetail();
     app.replaceChildren(...parts);
     annotateTerms(app);
     drawChart();
@@ -1332,6 +1557,7 @@
     $("#updated").textContent = `数据截至 ${S.idx.end}（UTC）· 导出于 ${S.idx.generated_at}`;
   }
   function bindOnce() {
+    bindDetail();
     bindTerms();
     $("#date").addEventListener("change", (e) => { if (e.target.value) select(didx(e.target.value)); });
     $("#prev").addEventListener("click", () => select(S.sel - 1));

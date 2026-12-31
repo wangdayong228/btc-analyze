@@ -119,6 +119,19 @@ def component_table(comp: pd.DataFrame, price: pd.Series) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("key")
 
 
+def evidence(tab: pd.DataFrame, end: pd.Timestamp) -> dict:
+    """逐条规则的检验结果，写入 scoring/evidence.json 供网页的子项详情使用。"""
+    num = lambda v: round(float(v), 4) if isinstance(v, (int, float)) and np.isfinite(v) else None  # noqa: E731
+    return {
+        "start": f"{EVAL_START:%Y-%m-%d}", "end": f"{end:%Y-%m-%d}", "h": MAIN_H, "min_days": MIN_DAYS,
+        "components": {key: {"verdict": r["verdict"], "days": int(r["days"]), "since": f"{pd.Timestamp(r['start']):%Y-%m}",
+                             **({} if r["verdict"] == "数据不足" else
+                                {"ic": num(r[f"ic{MAIN_H}"]), "lo": num(r["lo"]), "hi": num(r["hi"]),
+                                 "bull": num(r["bull_excess"]), "bear": num(r["bear_excess"])})}
+                       for key, r in tab.iterrows()},
+    }
+
+
 def sensitivity(store: Store, price: pd.Series) -> list[tuple[str, str, float]]:
     """阈值敏感性：换一组合理的阈值，IC 是否大致不变。"""
     ind = load_indicators(store)
@@ -362,6 +375,7 @@ def fixed_schemes(comp: pd.DataFrame, price: pd.Series, current: dict, cw: dict 
 @dataclass
 class BacktestResult:
     markdown: str
+    evidence: dict
 
 
 # ---------------- 方向概率（第 12 节） ----------------
@@ -671,4 +685,4 @@ def run(store: Store) -> BacktestResult:
            "- 用逻辑回归把信号换算成上涨概率，逐日样本外 Brier 技能分约为 0（概率只在基准率 ±2 个百分点内摆动），"
            "所以不给概率，只记档位，前向验证看 IC 与各档上涨占比。",
            "- 信号是看过数据后选的，日报先试用展示档位（标明未经前向验证），同时存进 `short_position` 表做前向验证，按日报第 9 节里事先定好的规则决定转正或撤下。", ""]
-    return BacktestResult(markdown="\n".join(md))
+    return BacktestResult(markdown="\n".join(md), evidence=evidence(tab, comp.index.max()))

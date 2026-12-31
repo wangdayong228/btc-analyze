@@ -2,6 +2,7 @@
 
 - index.json：元数据（日期范围、存档日期、状态定义、阈值、子项与权重）
 - history.json：逐日序列（价格、DVOL、四层得分、综合分、子项分数），列式存储
+- detail.json：逐日的子项原始值、判定依据和结构说明（EVAL_START 起），点开子项详情或查看没有存档日报的日子时才加载
 - reports/<日期>.json：存档日报（结论、结构化内容、Markdown 原文）
 - index.json 的 forward：前向验证记录（每天第一次给出的上涨概率、深跌概率），打分在浏览器里按所选日期计算
 """
@@ -16,11 +17,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from btc_analyze import config, forward
+from btc_analyze import config, forward, migration
 from btc_analyze.backtest import EVAL_START
 from btc_analyze.glossary import GLOSSARY
-from btc_analyze.scoring import CONCLUSIONS, CONF_REASONS, CONF_SIDE, load_indicators, load_weights, prob, regime
-from btc_analyze.scoring.components import COMPONENTS, LAYERS, OFF_REASONS
+from btc_analyze.indicators.meta import META
+from btc_analyze.report import RAW_INDICATOR
+from btc_analyze.scoring import (
+    CONCLUSIONS, CONF_REASONS, CONF_SIDE, explain, load_indicators, load_weights, prob, regime, structure_texts,
+)
+from btc_analyze.scoring.components import (
+    C_PCT, COMPONENTS, LAYERS, OFF_REASONS, PATH_AHEAD, STRUCT_KEYS, indicator_components, mvrv_path, path_rms, pct_rank,
+)
 from btc_analyze.storage import Store, utcnow
 
 SITE_DIR = config.DATA_DIR / "site"
@@ -37,6 +44,34 @@ def _write(path: Path, obj) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str), encoding="utf-8")
     os.replace(tmp, path)  # 原子替换，服务读取时不会读到半个文件
+
+
+def _sig(s: pd.Series, digits: int = 5) -> list:
+    """保留有效数字：各指标的量级差别很大。要拿来互相比较的数（aux）多留几位，免得很接近的两个数变成相等。"""
+    return [float(f"{v:.{digits}g}") if math.isfinite(v) else None for v in s.to_numpy(dtype=float)]
+
+
+def _detail(store: Store, ind: pd.DataFrame, end: pd.Timestamp) -> dict:
+    """子项详情的逐日数据。计算口径与打分完全相同（同样先去掉没有价格的日子）。"""
+    days = pd.date_range(EVAL_START, end, freq="D")
+    ind = ind[ind["price"].notna()]
+    raw = indicator_components(ind)[1]
+    path = mvrv_path(ind["mvrv"])
+    aux = {
+        **{f"pct_{k}": pct_rank(ind[k]) for k in C_PCT if k in ind},
+        **{k: ind[k] for k in ("price", "realized_price", "cvdd", "balanced_price", "ma_200d", "sma_20w", "ema_21w", "mvrv") if k in ind},
+        "ma_200d_prev": ind["ma_200d"].shift(20),
+        "path_ref": path["ref"], "path_ref_next": path["ref_next"], "path_rms": path_rms(path["total"]),
+    }
+    texts = structure_texts(store, days)
+    struct = {}
+    for k in STRUCT_KEYS:
+        if k in texts:  # 同一句话会连续出现很多天，存成「文字表 + 序号」
+            codes, words = pd.factorize(texts[k])
+            struct[k] = {"words": list(words), "i": [int(c) if c >= 0 else None for c in codes]}
+    return {"start": f"{EVAL_START:%Y-%m-%d}", "end": f"{end:%Y-%m-%d}",
+            "raw": {k: _sig(raw[k].reindex(days)) for k in raw}, "aux": {k: _sig(v.reindex(days), 8) for k, v in aux.items()},
+            "struct": struct}
 
 
 def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
@@ -99,6 +134,11 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
                  "backtest": {str(k): v for k, v in prob.BACKTEST.items()}},
     }
     index["glossary"] = GLOSSARY
+    index["explain"] = {
+        **explain.export(), "ahead": PATH_AHEAD,
+        "formats": {k: META[v][2] for k, v in RAW_INDICATOR.items() if v in META},
+        "migration": {"start": f"{migration.START:%Y-%m-%d}", "end": f"{migration.END:%Y-%m-%d}", "keys": list(migration.AFFECTED)},
+    }
     fc = forward.load(store)
     index["forward"] = {
         "min_eff": forward.MIN_EFF, "on_time_hours": forward.ON_TIME_HOURS,
@@ -108,5 +148,6 @@ def export(store: Store, site_dir: Path = SITE_DIR) -> dict:
                        for r in forward.load_dd(store).itertuples()],
     }
     _write(site_dir / "history.json", history)
+    _write(site_dir / "detail.json", _detail(store, ind, end))
     _write(site_dir / "index.json", index)
     return {"days": len(days), "reports": len(report_dates), "dir": str(site_dir)}

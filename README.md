@@ -170,10 +170,11 @@ scripts/web_service.sh uninstall        # 停止并删除
 - **选日期**：日期框、前一天 / 后一天、键盘 ← / →、点击图表，或「存档日报」下拉框；网址 `#2021-11-10` 可直接分享到某一天。
 - **任意历史日期**（2015-07 起）：
   - 周期状态、回撤风险、波动区间，在浏览器里按 `scoring/regime.py` 的规则重算，统计只用所选日期之前已经走完的行情，与 Python 报告在最新日期上结果一致；
-  - 四层得分和各子项分数（逐日只用当时数据计算，权重用当前版本）；
+  - 四层得分、各子项分数和原始值（逐日只用当时数据计算，权重用当前版本；原始值按现在库里的数据重算，数据商修订过的会与当天看到的不同）；
   - 「事后回看」：之后 30 / 90 / 180 / 365 天的实际涨跌、90 天最大回撤、30 天后价格是否落在当时的波动区间内。
-- **存档日报的日期**另外显示：子项原始值、各层要点、关键位、情景、数据滞后提示和 Markdown 原文。只有运行过 `report` 的日子才有存档，历史日期无法补出关键位和情景（结构识别需要按当时的 K 线重算）。
-- **页面结构**：日期栏下是吸顶的章节导航（各卡片用 `data-nav` 标名字，按页面顺序自动生成）。结论下面是「周期层」总览，明细来自存档日报的 `view.cycle`（`report.py` 的 `_cycle_detail`，日报第 1 节的文字也从这里取数）；没有这份明细的旧存档和历史日期只显示子项或分数。
+- **存档日报的日期**另外显示：各层要点、关键位、情景、数据滞后提示和 Markdown 原文。只有运行过 `report` 的日子才有存档，历史日期无法补出关键位和情景（结构识别需要按当时的 K 线重算）。
+- **页面结构**：日期栏下是吸顶的章节导航（各卡片用 `data-nav` 标名字，按页面顺序自动生成）。结论下面是「周期层」总览，明细来自存档日报的 `view.cycle`（`report.py` 的 `_cycle_detail`，日报第 1 节的文字也从这里取数）；没有这份明细的旧存档和历史日期只显示子项。
+- **子项详情**：点四层里的任意子项标签弹出，内容是判定过程、原因、对总分的贡献和回测可信度。区间和条件来自 `scoring/components.py`，文案在 `scoring/explain.py`（新增子项时要在 `TEXTS` 里补一条，否则导出会报错），回测结论来自 `scoring/evidence.json`（每次运行 `backtest` 自动更新），逐日原始值来自 `data/site/detail.json`（用到时才加载）。结构子项的历史判定说明缓存在 `score_struct_text` 表，第一次导出时补算全部历史，约 20 秒，之后每天只算新的一天。
 - 图表：对数坐标价格 + 每日周期状态色带 + 周期层 / 趋势层，可选全部 / 4 年 / 1 年 / 180 天；支持深浅色主题。
 
 ## 回测与校准（P5）
@@ -313,9 +314,9 @@ P5 只看买卖点的方向命中率，这里把它当交易策略来测盈亏�
   - `collect_log`：采集日志。
   - `indicators`、`indicator_snapshots`、`halving_overlay`：指标结果（见上文）。
   - `chan_bis`、`chan_zs`、`chan_signals`、`structure_snapshots`：结构识别结果。
-  - `score_struct_history`、`scores`、`daily_reports`、`forecasts`、`shadow_forecasts`、`short_position`：打分、报告与预测存档。
+  - `score_struct_history`、`score_struct_text`、`scores`、`daily_reports`、`forecasts`、`shadow_forecasts`、`short_position`：打分、报告与预测存档。
 - `data/reports/<日期>.md`：每日报告。
-- `data/site/`：网页数据（`index.json`、`history.json`、`reports/<日期>.json`），由 `report` / `export` 生成，可随时删除重建。
+- `data/site/`：网页数据（`index.json`、`history.json`、`detail.json`、`reports/<日期>.json`），由 `report` / `export` 生成，可随时删除重建。
 - `data/raw/<UTC 日期>/`：会被数据商回补修订的数据源，每天的原始响应都在这里存档，回测时以当日快照为准。
 
 所有时间均为 UTC，日线以 UTC 00:00 为界，只存已收盘的 K 线。

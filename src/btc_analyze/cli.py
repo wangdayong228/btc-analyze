@@ -237,7 +237,10 @@ def cmd_chan_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_backtest(args: argparse.Namespace) -> int:
+    import json
+
     from btc_analyze import backtest, config
+    from btc_analyze.scoring.explain import EVIDENCE_FILE
 
     store = Store()
     try:
@@ -257,6 +260,7 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"{time.strftime('%Y-%m-%d')}.md"
     path.write_text(res.markdown, encoding="utf-8")
+    EVIDENCE_FILE.write_text(json.dumps(res.evidence, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     log.info("回测报告 %s，用时 %.0fs", path, time.time() - t)
     if not args.quiet:
         print(res.markdown)
