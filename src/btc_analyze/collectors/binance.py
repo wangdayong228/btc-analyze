@@ -3,8 +3,9 @@
 持仓量、多空比、季度基差的统计接口只保留最近 30 天，更早的历史另外回补（每次运行只补缺的日子）：
 - 持仓量、多空比：data.binance.vision 的每日 metrics 文件（2020-09 起，5 分钟快照），取每天 00:00 的快照，
   与接口的日数据口径一致（持仓量逐位相同，多空比相差 < 0.1%）；
-- 季度基差：季度合约连续 K 线与指数价格 K 线的日收盘算出（2021-02 起），与接口的值相差约 0.0002（年化约 0.2 个百分点）；
-  距交割不足 7 天的日子年化会被放大，跳过。
+- 季度基差：季度合约连续 K 线与指数价格 K 线的日收盘算出（2021-02 起），与接口的值相差约 0.0002（年化约 0.2 个百分点）。
+  只存未年化的价差率：接口的年化值在换季后会用新合约的到期天数改写旧日子（2026-12-25 换季时，12-23 从 41% 变成 0.6%），
+  所以不采集，年化在 indicators/market.py 里按当时的到期日自己算。
 """
 
 from __future__ import annotations
@@ -114,7 +115,7 @@ RECENT_30D_ENDPOINTS = {
     "top_ls_account": ("/futures/data/topLongShortAccountRatio", {}, {"longShortRatio": "top_ls_account_ratio"}),
     "top_ls_position": ("/futures/data/topLongShortPositionRatio", {}, {"longShortRatio": "top_ls_position_ratio"}),
     "taker": ("/futures/data/takerlongshortRatio", {}, {"buySellRatio": "taker_buy_sell_ratio", "buyVol": "taker_buy_vol_btc", "sellVol": "taker_sell_vol_btc"}),
-    "basis_quarter": ("/futures/data/basis", {"contractType": "CURRENT_QUARTER"}, {"basisRate": "quarter_basis_rate", "annualizedBasisRate": "quarter_annualized_basis_rate"}),
+    "basis_quarter": ("/futures/data/basis", {"contractType": "CURRENT_QUARTER"}, {"basisRate": "quarter_basis_rate"}),
 }
 RECENT_PERIODS = ["1h", "1d"]
 
@@ -129,20 +130,6 @@ VISION_FIELDS = {
     "count_long_short_ratio": "global_ls_account_ratio",
 }
 BASIS_START = date(2021, 2, 1)
-
-
-def _quarter_expiry(t: pd.Timestamp) -> pd.Timestamp:
-    """t 之后最近一次季度合约交割：3 / 6 / 9 / 12 月最后一个周五 08:00 UTC。"""
-    y, m = t.year, t.month
-    while True:
-        qm = ((m - 1) // 3 + 1) * 3
-        last = pd.Timestamp(year=y, month=qm, day=1) + pd.offsets.MonthEnd(0)
-        exp = last - pd.Timedelta(days=(last.weekday() - 4) % 7) + pd.Timedelta(hours=8)
-        if exp > t:
-            return exp
-        m = qm + 1
-        if m > 12:
-            y, m = y + 1, 1
 
 
 class BinanceFutures(Collector):
@@ -227,15 +214,9 @@ class BinanceFutures(Collector):
         df.index = pd.to_datetime(df.index, unit="ms") + pd.Timedelta(days=1)  # 收盘快照 = 次日 00:00，同接口
         df = df[~df.index.isin(have)]
         df["rate"] = df["q"] / df["i"] - 1
-        df["days_left"] = [(_quarter_expiry(t) - t).total_seconds() / 86400 for t in df.index]
-        df = df[df["days_left"] >= 7]
         if df.empty:
             return 0
-        df["ann"] = df["rate"] * 365 / df["days_left"]
-        n = store.upsert_series(pd.concat([
-            series_frame(src, "quarter_basis_rate", "1d", df.index, df["rate"]),
-            series_frame(src, "quarter_annualized_basis_rate", "1d", df.index, df["ann"]),
-        ]))
+        n = store.upsert_series(series_frame(src, "quarter_basis_rate", "1d", df.index, df["rate"]))
         log.info("binance basis history: %d rows", n)
         return n
 

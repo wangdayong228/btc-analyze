@@ -6,6 +6,30 @@ import pandas as pd
 
 from btc_analyze import config
 
+BASIS_MIN_DAYS = 7  # 距交割不足 7 天时，很小的价差除以很短的时间，年化会被放大到没有意义，不算
+
+
+def _quarter_expiry(t: pd.Timestamp) -> pd.Timestamp:
+    """t 之后最近一次季度合约交割：3 / 6 / 9 / 12 月最后一个周五 08:00 UTC。"""
+    y, m = t.year, t.month
+    while True:
+        qm = ((m - 1) // 3 + 1) * 3
+        last = pd.Timestamp(year=y, month=qm, day=1) + pd.offsets.MonthEnd(0)
+        exp = last - pd.Timedelta(days=(last.weekday() - 4) % 7) + pd.Timedelta(hours=8)
+        if exp > t:
+            return exp
+        m = qm + 1
+        if m > 12:
+            y, m = y + 1, 1
+
+
+def annualized_basis(rate: pd.Series) -> pd.Series:
+    """季度合约价差率 → 年化。index 的 D 日对应 D 日收盘（次日 00:00）的快照，到期天数从那一刻算起。
+    距交割不足 BASIS_MIN_DAYS 天的日子留空，打分时沿用之前最近的值（scoring.load_indicators 的滞后填充），换季后自动恢复。"""
+    t = rate.index + pd.Timedelta(days=1)
+    left = pd.Series([(_quarter_expiry(x) - x) / pd.Timedelta(days=1) for x in t], index=rate.index)
+    return (rate * 365 / left).where(left >= BASIS_MIN_DAYS)
+
 
 def compute(index: pd.DatetimeIndex, d: dict[str, pd.Series]) -> pd.DataFrame:
     """d: daily input series keyed by name (missing keys are fine)."""
@@ -25,7 +49,7 @@ def compute(index: pd.DatetimeIndex, d: dict[str, pd.Series]) -> pd.DataFrame:
     out["oi_btc"] = get("oi_btc")
     out["oi_7d_change_pct"] = out["oi_btc"].pct_change(7, fill_method=None) * 100
     out["oi_to_mcap"] = out["oi_usd"] / get("mcap")
-    out["basis_quarter_annualized"] = get("basis_quarter_annualized")
+    out["basis_quarter_annualized"] = annualized_basis(get("basis_quarter_rate"))
     out["global_ls_account_ratio"] = get("global_ls_account_ratio")
     out["top_ls_position_ratio"] = get("top_ls_position_ratio")
     out["taker_buy_sell_ratio"] = get("taker_buy_sell_ratio")

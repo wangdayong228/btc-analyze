@@ -69,7 +69,7 @@ def compute_all(store: Store) -> Result:
         "premium_index": ld.daily(um, "premium_index"),
         "oi_usd": ld.daily(um, "oi_usd", snapshot=True),
         "oi_btc": ld.daily(um, "oi_btc", snapshot=True),
-        "basis_quarter_annualized": ld.daily(um, "quarter_annualized_basis_rate", snapshot=True),
+        "basis_quarter_rate": ld.daily(um, "quarter_basis_rate", snapshot=True),
         "global_ls_account_ratio": ld.daily(um, "global_ls_account_ratio", snapshot=True),
         "top_ls_position_ratio": ld.daily(um, "top_ls_position_ratio", snapshot=True),
         "taker_buy_sell_ratio": ld.daily(um, "taker_buy_sell_ratio"),
