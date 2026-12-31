@@ -20,4 +20,4 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-btc_analyze = ["scoring/weights.json", "web/static/*"]
+btc_analyze = ["scoring/weights.json", "scoring/evidence.json", "web/static/*"]

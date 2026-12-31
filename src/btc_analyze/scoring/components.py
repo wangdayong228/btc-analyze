@@ -72,9 +72,17 @@ PCT_ZONES = Zones((0.1, 0.3, 0.7, 0.9), (2, 1, 0, -1, -2), ("极低估", "偏低
                   ranges=("分位 <10%", "分位 10～30%", "分位 30～70%", "分位 70～90%", "分位 ≥90%"))
 
 
-def pct_score(x: pd.Series, window: int = 4 * 365) -> pd.Series:
-    """截至当天、最近 window 天内的分位数 → 分数（越高越贵 → 越负）。"""
-    pct = x.rolling(window, min_periods=window).rank(pct=True)
+PCT_WINDOW = 4 * 365
+
+
+def pct_rank(x: pd.Series, window: int = PCT_WINDOW) -> pd.Series:
+    """截至当天、最近 window 天内的分位数。"""
+    return x.rolling(window, min_periods=window).rank(pct=True)
+
+
+def pct_score(x: pd.Series, window: int = PCT_WINDOW) -> pd.Series:
+    """分位数 → 分数（越高越贵 → 越负）。"""
+    pct = pct_rank(x, window)
     return PCT_ZONES.score(pct).where(pct.notna())
 
 
@@ -264,10 +272,14 @@ def mvrv_path(mvrv: pd.Series, ahead: int = PATH_AHEAD) -> pd.DataFrame:
     return out
 
 
+def path_rms(total: pd.Series, window: int = 4 * 365) -> pd.Series:
+    """截至当天、最近 window 天的均方根，作为路径引力「多大算大」的标尺。"""
+    return np.sqrt((total ** 2).rolling(window, min_periods=365).mean())
+
+
 def path_score(total: pd.Series, window: int = 4 * 365) -> pd.Series:
-    """路径引力 → 连续分数：除以截至当天、最近 window 天的均方根，限制在 ±1 内再 ×2。"""
-    rms = np.sqrt((total ** 2).rolling(window, min_periods=365).mean())
-    return 2 * (total / rms).clip(-1, 1)
+    """路径引力 → 连续分数：除以均方根，限制在 ±1 内再 ×2。"""
+    return 2 * (total / path_rms(total, window)).clip(-1, 1)
 
 
 def indicator_components(ind: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:

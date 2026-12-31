@@ -126,6 +126,14 @@ CREATE TABLE IF NOT EXISTS score_struct_history (
     PRIMARY KEY (date, key)
 );
 
+-- 上面分数对应的判定说明（如「向下背驰（力度比 0.72）」），同样增量缓存，供网页的子项详情使用
+CREATE TABLE IF NOT EXISTS score_struct_text (
+    date DATE NOT NULL,
+    key VARCHAR NOT NULL,
+    text VARCHAR,
+    PRIMARY KEY (date, key)
+);
+
 -- 全历史子项与层得分（每次整表替换）
 CREATE TABLE IF NOT EXISTS scores (
     date DATE NOT NULL,
@@ -361,6 +369,23 @@ class Store:
         long["date"] = pd.to_datetime(long["date"]).dt.date
         self.con.register("_h", long)
         self.con.execute("INSERT OR REPLACE INTO score_struct_history SELECT date, key, value FROM _h")
+        self.con.unregister("_h")
+
+    def load_struct_text(self) -> pd.DataFrame:
+        df = self.con.execute("SELECT date, key, text FROM score_struct_text").df()
+        if df.empty:
+            return pd.DataFrame(index=pd.DatetimeIndex([]))
+        wide = df.pivot(index="date", columns="key", values="text")
+        wide.index = pd.DatetimeIndex(wide.index)
+        return wide
+
+    def append_struct_text(self, wide: pd.DataFrame) -> None:
+        if wide.empty:
+            return
+        long = wide.rename_axis("date").reset_index().melt(id_vars="date", var_name="key", value_name="text")
+        long["date"] = pd.to_datetime(long["date"]).dt.date
+        self.con.register("_h", long)
+        self.con.execute("INSERT OR REPLACE INTO score_struct_text SELECT date, key, text FROM _h")
         self.con.unregister("_h")
 
     def save_scores(self, comp: pd.DataFrame, layers: pd.DataFrame, report: dict) -> None:

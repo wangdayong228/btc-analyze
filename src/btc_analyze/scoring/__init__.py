@@ -146,12 +146,12 @@ def phase(ind: pd.Series, row: pd.Series) -> str:
 
 # ---------------- 结构子项的历史（逐日前推） ----------------
 
-def structure_history(store: Store, dates: pd.DatetimeIndex) -> pd.DataFrame:
-    """对每个日期 d，只用 d 收盘前已完成的周 K / 日 K 计算结构子项分数。"""
+def structure_history(store: Store, dates: pd.DatetimeIndex) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """对每个日期 d，只用 d 收盘前已完成的周 K / 日 K 计算结构子项，返回 (分数, 判定说明)。"""
     from btc_analyze.structure import level_state, load_bars, wave_counts
 
     wk, dy = load_bars(store, "1w"), load_bars(store, "1d")
-    rows = {}
+    rows, texts = {}, {}
     t0 = time.time()
     for d in dates:
         summary = {"levels": {}, "waves": {}}
@@ -161,11 +161,22 @@ def structure_history(store: Store, dates: pd.DatetimeIndex) -> pd.DataFrame:
             _, st, bis_df = level_state(bars)
             summary["levels"][level] = st
             summary["waves"][level] = wave_counts(bis_df, st, float(bars["close"].iloc[-1]))
-        sc, _ = features_from_structure(summary, d)
-        rows[d] = sc
+        rows[d], texts[d] = features_from_structure(summary, d)
     if len(dates):
         log.info("结构子项历史：%d 天，用时 %.0fs", len(dates), time.time() - t0)
-    return pd.DataFrame.from_dict(rows, orient="index")
+    return pd.DataFrame.from_dict(rows, orient="index"), pd.DataFrame.from_dict(texts, orient="index")
+
+
+def structure_texts(store: Store, dates: pd.DatetimeIndex) -> pd.DataFrame:
+    """结构子项的历史判定说明（日期 × 子项），增量计算并缓存在 score_struct_text 表。只有网页的子项详情用到。"""
+    cached = store.load_struct_text()
+    want = dates[dates >= STRUCT_HISTORY_START]
+    missing = want.difference(cached.index)
+    if len(missing):
+        new = structure_history(store, missing)[1]
+        store.append_struct_text(new)
+        cached = pd.concat([cached, new])
+    return cached.reindex(dates)
 
 
 @dataclass
@@ -196,8 +207,9 @@ def compute_scores(store: Store, structure_summary: dict) -> ScoreResult:
     want = ind.index[(ind.index >= STRUCT_HISTORY_START) & (ind.index < date)]
     missing = want.difference(cached.index) if not cached.empty else want
     if len(missing):
-        new = structure_history(store, missing)
+        new, texts = structure_history(store, missing)
         store.append_struct_history(new)
+        store.append_struct_text(texts)
         cached = pd.concat([cached, new]) if not cached.empty else new
     hist = cached.reindex(columns=STRUCT_KEYS)
 
